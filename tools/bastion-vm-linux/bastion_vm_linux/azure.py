@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 
@@ -17,7 +17,7 @@ class CommandError(RuntimeError):
 
 
 def resolve_executable(name: str) -> str | None:
-    """Resolve native executables and Windows command shims deterministically."""
+    """The program's path on PATH, trying the `.exe`, `.cmd` and `.bat` forms first on Windows."""
     if sys.platform == "win32" and Path(name).suffix == "":
         candidates = (f"{name}.exe", f"{name}.cmd", f"{name}.bat", name)
     else:
@@ -29,18 +29,30 @@ def resolve_executable(name: str) -> str | None:
 
 
 def azure_cli_command(*args: str) -> list[str]:
-    """Build an Azure CLI command without Windows batch-file reparsing."""
+    """An Azure CLI command, started as dp-instance starts it.
+
+    Only Windows finds a batch launcher, `az.cmd` or `az.bat`, which runs through `cmd.exe`, and
+    `cmd.exe` re-parses the arguments. The launcher only runs `..\\python.exe -IBm azure.cli`, so
+    that Python runs directly instead, with `-X utf8` so it writes UTF-8.
+    """
     executable = resolve_executable("az")
     if executable is None:
         return ["az", *args]
-    if sys.platform == "win32" and Path(executable).suffix.casefold() == ".cmd":
-        python = PureWindowsPath(executable).parent.parent / "python.exe"
-        return [str(python), "-IBm", "azure.cli", *args]
-    return [executable, *args]
+    launcher = Path(executable)
+    if launcher.suffix.casefold() not in {".bat", ".cmd"}:
+        return [executable, *args]
+    python = launcher.parent.parent / "python.exe"
+    if not python.is_file():
+        raise CommandError(
+            f"The Azure CLI's Python wasn't found for {launcher}: {python}. Install the Azure CLI "
+            "from its MSI, winget or ZIP package, then run the command again; a pip, pipx or "
+            "uv tool install isn't supported."
+        )
+    return [str(python), "-X", "utf8", "-IBm", "azure.cli", *args]
 
 
 def display_command(command: list[str]) -> str:
-    """Render a command for diagnostics without changing its execution shape."""
+    """The command as this system's shell would show it, for messages."""
     if os.name == "nt":
         return subprocess.list2cmdline(command)
     return shlex.join(command)
@@ -111,7 +123,14 @@ class AzureCli:
 
     def _execute(self, command: list[str], *, parse_json: bool) -> Any:
         try:
-            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
         except OSError as exc:
             raise CommandError(
                 f"could not start Azure CLI command {display_command(command)}: {exc}"
@@ -135,6 +154,8 @@ class AzureCli:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
         except OSError as exc:
             raise CommandError(

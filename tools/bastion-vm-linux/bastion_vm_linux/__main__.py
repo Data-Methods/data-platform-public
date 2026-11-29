@@ -4,8 +4,8 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import deployment
-from .azure import AzureCli, CommandError
+from . import azure, deployment
+from .azure import CommandError
 from .changes import confirm, render_plan
 from .config import DEFAULT_FILE, WorkstationConfig, configure, validate_context
 from .tunnel import DEFAULT_PORT, port_number
@@ -47,25 +47,25 @@ def main(argv: list[str] | None = None) -> int:
                 "copy it to this machine and run tunnel in its folder, or name it with --file."
             )
         config = WorkstationConfig.load(args.file)
-        azure = AzureCli(subscription=config.subscription_id)
-        validate_context(config, azure)
+        client = azure.AzureCli(subscription=config.subscription_id)
+        validate_context(config, client)
         print(f"Platform Instance: {config.platform_instance_key}")
         print(f"Subscription: {config.subscription_id}")
         print(f"Stack: {config.name_prefix}-vm")
         if args.action == "connection":
-            deployment.connection(config, azure)
+            deployment.connection(config, client)
             return 0
         if args.action == "tunnel":
-            return deployment.tunnel(config, azure, args.port)
+            return deployment.tunnel(config, client, args.port)
         if args.action == "authorize":
-            planned = deployment.authorization_changes(config, azure)
+            planned = deployment.authorization_changes(config, client)
             blockers = []
         elif args.action == "delete":
-            planned = deployment.deletion_changes(config, azure)
+            planned = deployment.deletion_changes(config, client)
             blockers = []
         else:
-            planned = deployment.changes(config, azure)
-            blockers = deployment.blockers(config, azure) if args.action == "status" else []
+            planned = deployment.changes(config, client)
+            blockers = deployment.blockers(config, client) if args.action == "status" else []
         if args.action == "status":
             render_plan("Bastion VM", "status", planned, dry_run=False, blockers=blockers)
             print(
@@ -81,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
         if not confirm(f"Bastion VM {args.action}", yes=args.yes):
             print("Cancelled")
             return 0
-        getattr(deployment, args.action)(config, azure)
+        getattr(deployment, args.action)(config, client)
         return 0
     except (CommandError, ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

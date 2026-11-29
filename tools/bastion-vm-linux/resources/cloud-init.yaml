@@ -25,4 +25,4 @@ write_files:
 
 runcmd:
   - [ bash, -lc, 'mkdir -p /opt/data-platform-bastion-vm' ]
-  - [ bash, -lc, '/usr/local/sbin/install-data-platform-bastion-vm-tools.sh 2>&1 | tee /var/log/data-platform-bastion-vm-install.log' ]
+  - [ bash, -lc, 'set -o pipefail; /usr/local/sbin/install-data-platform-bastion-vm-tools.sh 2>&1 | tee /var/log/data-platform-bastion-vm-install.log' ]

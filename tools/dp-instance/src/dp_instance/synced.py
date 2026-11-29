@@ -37,7 +37,9 @@ def provider(path: Path) -> str | None:
     cloud = home / "Library" / "CloudStorage"
     if _within(resolved, cloud) and resolved != cloud:
         name = resolved.relative_to(cloud).parts[0].casefold()
-        return next((label for prefix, label in CLOUD_STORAGE.items() if name.startswith(prefix)), name)
+        return next(
+            (label for prefix, label in CLOUD_STORAGE.items() if name.startswith(prefix)), name
+        )
     mobile = home / "Library" / "Mobile Documents"
     if _within(resolved, mobile):
         return "iCloud Drive"

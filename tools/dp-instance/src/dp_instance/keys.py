@@ -19,8 +19,8 @@ def read_key() -> str:
         descriptor = sys.stdin.fileno()
         saved = termios.tcgetattr(descriptor)
         try:
-            # Switch at once: waiting for pending output to drain can stall the key behind a
-            # terminal that is still drawing.
+            # Switch at once: waiting for pending output to drain can stall the key while the
+            # terminal is still drawing.
             tty.setcbreak(descriptor, termios.TCSANOW)
             read = os.read(descriptor, 1)
             key = read.decode(errors="ignore") if read else "\x04"
@@ -31,8 +31,26 @@ def read_key() -> str:
     return key.lower()
 
 
+def flush() -> None:
+    """Drop what was typed before a keypress question showed, so a key pressed early never
+    answers it.
+
+    Only keypress questions flush; a prompt for a value keeps what was typed or pasted ahead.
+    """
+    if sys.platform == "win32":
+        import msvcrt
+
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+    elif sys.stdin.isatty():
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+
+
 def choose(allowed: str, default: str | None = None) -> str:
-    """Wait for one of the allowed keys; Enter picks the default, if there is one."""
+    """The first allowed key pressed after the question shows; Enter gives the default, if any."""
+    flush()
     while True:
         key = read_key()
         if key in ("\r", "\n") and default is not None:

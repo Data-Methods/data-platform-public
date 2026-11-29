@@ -1,131 +1,122 @@
-"""Handoff pages: one per external system, grouping every component's work there.
+"""Check files: one per check that ran, item by item.
 
-A handoff is work in a system the platform doesn't administer, done by whoever holds the
-rights there, the operator included. Each component supplies the text of its own actions;
-dp-instance groups them by system, adds who asked from the operator's own Azure sign-in, and
-writes `handoffs/<system>.md` in the run's record. A page never holds a credential or a
-contact name.
+A check's items are what it looks for, each with who does it, what it needs and what was found.
+dp-instance writes `handoffs/<component>/<check>.md` in the run's record: the check's name, when
+it ran and its counts, then the items not passed and those passed, each in full. A file never
+holds a credential: the engine refuses an item whose values name one.
 """
 
 from __future__ import annotations
 
-from datetime import date
+from collections.abc import Iterable
 from pathlib import Path
 
-from . import processes
-from .outcome import Stop
-from .screen import link
+from rich.text import Text
 
-SYSTEMS = {
-    "azure": "Azure",
-    "azure-devops": "Azure DevOps",
-    "dns": "DNS",
-    "entra": "Microsoft Entra",
-    "exchange": "Exchange",
-    "github": "GitHub",
-    "jira": "Jira",
-    "network": "The client's network",
-    "snowflake": "Snowflake",
-    "teams": "Microsoft Teams",
+from .record import now
+from .screen import link
+from .walk.plan_pass import NOT_PASSED, WAIVED, Planned, named
+
+# Who does an item's work, as a file names it.
+RESPONSIBILITIES = {
+    "prerequisite": "A prerequisite, done before the platform is deployed.",
+    "handoff": "A handoff, done outside the platform by whoever holds the rights.",
+    "platform": "The platform's own work.",
 }
 
 
-def system_name(system: str) -> str:
-    return SYSTEMS.get(system, system)
+def path(folder: Path, planned: Planned) -> Path:
+    """A check's file in a run's `handoffs/`."""
+    return folder / planned.node.component / f"{planned.node.step.name}.md"
 
 
-def asker() -> str:
-    """Who asked: the operator's own Azure sign-in, when there is one."""
-    try:
-        found = processes.run(
-            "az",
-            "account",
-            "show",
-            "--query",
-            "user.name",
-            "--output",
-            "tsv",
-            "--only-show-errors",
-            check=False,
-        )
-    except Stop:
-        return "the operator running dp-instance"
-    name = found.stdout.strip() if found.ok else ""
-    return name or "the operator running dp-instance"
+def page_link(shown: str, file: Path) -> Text:
+    """A check file's path, which opens the file where the terminal can."""
+    return link(shown, file.resolve().as_uri())
 
 
-def page_link(shown: str, path: Path):
-    """A handoff page's path, which opens the page where the terminal can."""
-    return link(shown, path.resolve().as_uri())
+def counted(planned: Planned) -> str:
+    """A check's items counted as its block says them, such as `1 of 4 items not passed`."""
+    items = planned.items
+    total = len(items)
+    noun = "item" if total == 1 else "items"
+    failed = sum(item.get("result") == NOT_PASSED for item in items)
+    waived = sum(item.get("result") == WAIVED for item in items)
+    if failed:
+        return f"{failed} of {total} {noun} not passed"
+    if waived == total:
+        return f"{waived} of {total} {noun} waived"
+    said = f"{total - waived} of {total} {noun} passed"
+    return f"{said}, {waived} waived" if waived else said
 
 
-def show_optional(screen, systems: dict[str, tuple[int, str, Path]]) -> None:
-    """The optional outside work, a system each: how many items it holds and its page."""
-    screen.stage("Optional Handoffs")
-    for system, (count, shown, path) in systems.items():
-        screen.blank()
-        screen.print(f"{system_name(system)}: {count} item{'s' if count != 1 else ''}")
-        screen.print(page_link(shown, path))
+def _needs(item: dict) -> list[tuple[str, str]]:
+    return [(str(need.get("label")), str(need.get("value"))) for need in item.get("needs") or ()]
 
 
-def _section(item: dict) -> list[str]:
-    if item.get("required"):
-        need = "**Required.** The platform needs this, so the run waits for it."
-    else:
-        need = "**Optional.** Nothing waits for this."
-    lines = [
-        f"## {item.get('title', item.get('id', 'Outside work'))}",
-        "",
-        need,
-        "",
-        f"**What and why.** {item.get('why', '')}",
-        "",
-    ]
-    if item.get("by_when"):
-        lines += [f"**By when.** {item['by_when']}", ""]
-    values = item.get("values") or {}
-    if values:
-        lines += ["**The exact values.**", "", "| Value | |", "| --- | --- |"]
-        lines += [f"| {label} | `{value}` |" for label, value in values.items()]
-        lines.append("")
-    lines += [f"**Rights needed.** {item.get('rights', '')}", ""]
-    if item.get("steps"):
-        lines += ["**Steps.**", ""]
-        lines += [f"{number}. {step}" for number, step in enumerate(item["steps"], 1)]
-        lines.append("")
-    if item.get("commands"):
-        lines += ["**Commands.**", "", "```", *item["commands"], "```", ""]
-    lines += [
-        f"**What restarts.** {item.get('restarts') or 'Nothing restarts.'}",
-        "",
-        f"**How to check it worked.** {item.get('check', '')}",
-        "",
-        f"From `{item.get('component', '')}`'s step `{item.get('step', '')}` (`{item.get('id', '')}`).",
-        "",
-    ]
+def shared(items: tuple[dict, ...]) -> tuple[str | None, list[tuple[str, str]]]:
+    """What every item of a check of more than one says alike: who does it, and each need with
+    the same value in all; said once, above the items."""
+    if len(items) < 2:
+        return None, []
+    responsibilities = {str(item.get("responsibility")) for item in items}
+    who = responsibilities.pop() if len(responsibilities) == 1 else None
+    common = [need for need in _needs(items[0]) if all(need in _needs(item) for item in items[1:])]
+    return who, common
+
+
+def _item(item: dict, who: str | None, common: list[tuple[str, str]]) -> list[str]:
+    lines = [f"### {item.get('what')}", ""]
+    if item.get("found"):
+        lines += [f"Found: {item['found']}", ""]
+    if item.get("result") == WAIVED:
+        lines += ["Waived: nothing checks it yet.", ""]
+    responsibility = RESPONSIBILITIES.get(str(item.get("responsibility")))
+    if responsibility and who is None:
+        lines += [responsibility, ""]
+    needs = [f"- {label}: {value}" for label, value in _needs(item) if (label, value) not in common]
+    if needs:
+        lines += [*needs, ""]
     return lines
 
 
-def write_pages(folder: Path, sections: list[dict], instance: str, asked_by: str) -> dict[str, Path]:
-    """One page per system; returns each system's page. Required work comes first."""
-    by_system: dict[str, dict[str, dict]] = {}
-    for item in sections:
-        by_system.setdefault(item.get("system", "other"), {})[item.get("id", str(len(by_system)))] = item
-    written = {}
-    for system, items in sorted(by_system.items()):
-        ordered = sorted(items.values(), key=lambda item: (not item.get("required"), item.get("id", "")))
-        lines = [
-            f"# {system_name(system)}: outside work for {instance}",
-            "",
-            f"Asked by {asked_by} on {date.today().isoformat()}, for the Platform Instance "
-            f"`{instance}`. Each section is one piece of work in {system_name(system)}; "
-            "dp-instance observes when it's done, whoever does it.",
-            "",
-        ]
-        for item in ordered:
-            lines += _section(item)
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{system}.md"
-        path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-        written[system] = path
+def write(folder: Path, planned: Planned) -> Path | None:
+    """Write a check's file, and return it; None for a check that ran no item."""
+    if not planned.node.step.check or not planned.items:
+        return None
+    items = planned.items
+    failed = [item for item in items if item.get("result") == NOT_PASSED]
+    passed = [item for item in items if item.get("result") != NOT_PASSED]
+    noun = "item" if len(items) == 1 else "items"
+    lines = [
+        f"# {named(planned.node)}",
+        "",
+        f"Checked {now()}: {len(items)} {noun}, {len(failed)} not passed.",
+        "",
+    ]
+    who, common = shared(items)
+    if who is not None or common:
+        lines += ["## Every item", ""]
+        if who in RESPONSIBILITIES:
+            lines += [RESPONSIBILITIES[who], ""]
+        if common:
+            lines += [*(f"- {label}: {value}" for label, value in common), ""]
+    for title, group in (("Not passed", failed), ("Passed", passed)):
+        if group:
+            lines += [f"## {title}", ""]
+            for item in group:
+                lines += _item(item, who, common)
+    written = path(folder, planned)
+    written.parent.mkdir(parents=True, exist_ok=True)
+    written.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
     return written
+
+
+def names(found: Iterable[Planned], url: str) -> bool:
+    """Whether any check's item names ``url``, such as an Adoption PR's, in what it is or needs."""
+    return any(
+        url in str(item.get("what"))
+        or any(url in str(need.get("value")) for need in item.get("needs") or ())
+        for planned in found
+        for item in planned.items
+    )

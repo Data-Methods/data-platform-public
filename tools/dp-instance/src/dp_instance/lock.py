@@ -1,18 +1,16 @@
-"""The run lock, as Terraform's state lock works: one per instance, a 60-second lease on the `lock`
-blob in the instance's shared run record.
+"""The run lock: one per instance, a 60-second lease on the `lock` blob in its shared state.
 
-`prepare`, `apply`, `resume`, `plan`, `verify` and the `secret` commands each take it as they
-start and release it as they exit, holding it the whole time, a question's wait included. While
-another command holds it, a command refuses, naming the holder and since when; the blob names
-its holder while the lease is held. A background thread renews the lease every 15 to 20
-seconds, starting no process: the token it signs in with is read again only about hourly.
-Before each component call and at each step boundary the command reads the renewer's last
-result, never the network, and stops once the lock is lost: a renewal the service refused, or
-none that succeeded within the lease's minute, measured by both the monotonic and the wall
-clock, so a workstation that slept counts the time it slept. A process that crashes or is
-killed leaves its lease to lapse within a minute. `dp-instance unlock RUN` breaks the lease the
-named run's command holds, for a process that hangs while alive, and notes who cleared it in
-the run's record.
+It works as Terraform's state lock does. `prepare`, `apply`, `plan` and the `secret` commands
+hold it from start to exit, waits for a person's answer included. While the lease is held, the
+blob names the holder, so another command can refuse by naming it. A background thread renews
+the lease every 15 to 20 seconds, starting no process: its token is read again only about hourly.
+
+Before each component call and each write to the shared state, the command checks the
+renewer's last result, never the network, and stops once the lock is lost: a renewal was
+refused, or none succeeded within the lease's minute. That minute is measured by both the
+monotonic and the wall clock, so time a workstation spent asleep counts. A process that crashes
+or is killed leaves its lease to lapse within a minute; `dp-instance unlock RUN` breaks the
+lease of one that hangs while alive.
 """
 
 from __future__ import annotations
@@ -21,13 +19,13 @@ import json
 import random
 import socket
 import threading
-import time
 import uuid
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
+from . import clock
 from .blobs import BlobError
-from .outcome import Next, Result, Stop, failed
+from .outcome import NO_CHANGES, Result, Stop, failed
 from .record import now
 from .shared import LOCK, SCHEMA_VERSION, Shared
 
@@ -36,7 +34,7 @@ if TYPE_CHECKING:
 
 LEASE_SECONDS = 60
 RENEW_EVERY = (15, 20)
-# How long releasing waits for a renewal under way.
+# Seconds a release waits for a renewal under way.
 JOIN_SECONDS = 15
 # What the service answers a renewal of a lease that's no longer this command's.
 LOST = (
@@ -76,8 +74,9 @@ class Holder:
 
 
 def operator(shared: Shared) -> dict[str, str]:
-    """Who runs this command, and where: the account the storage token's own claims name, the
-    one that signs every request, and the workstation's name."""
+    """Who runs this command and where: the account the storage token's own claims name, which
+    signs every request, and the workstation's name.
+    """
     return {**shared.container.token.identity(), "host": socket.gethostname()}
 
 
@@ -98,27 +97,20 @@ def refusal(holder: Holder | None) -> Stop:
             "failed",
             "Another dp-instance command has just taken the instance's run lock; nothing has changed.",
             reason="locked",
-            next=(Next("dp-instance status", "names the command that holds it"),),
         )
     return Stop(
         "failed",
         f"Another dp-instance command holds the instance's run lock: {holder.describe()}. Nothing has "
         "changed; run this command again once it has finished. A command that ended without releasing "
-        "the lock, such as one that crashed, leaves it within a minute.",
+        "the lock, such as one that crashed, leaves it within a minute"
+        + (
+            f"; if that command hangs while its process is still alive, `dp-instance unlock "
+            f"{holder.run}` clears it."
+            if holder.run
+            else "."
+        ),
         reason="locked",
         holder=asdict(holder),
-        next=(
-            *(
-                (
-                    Next(
-                        f"dp-instance unlock {holder.run}",
-                        "clears it, only if that command hangs while its process is still alive",
-                    ),
-                )
-                if holder.run
-                else ()
-            ),
-        ),
     )
 
 
@@ -143,7 +135,7 @@ class RunLock:
         container = self.shared.container
         lease = str(uuid.uuid4())
         for attempt in range(2):
-            sent = (time.monotonic(), time.time())
+            sent = (clock.monotonic(), clock.now())
             try:
                 container.lease(LOCK, "acquire", proposed=lease, seconds=LEASE_SECONDS)
                 break
@@ -160,7 +152,9 @@ class RunLock:
                     raise self.shared.unavailable(error, "create the run lock in") from None
         self.lease = lease
         self._renewed = sent
-        self._thread = threading.Thread(target=self._renew, name="dp-instance run lock", daemon=True)
+        self._thread = threading.Thread(
+            target=self._renew, name="dp-instance run lock", daemon=True
+        )
         self._thread.start()
         self._write()
 
@@ -182,8 +176,8 @@ class RunLock:
             self._write()
 
     def _renew(self) -> None:
-        while not self._stopping.wait(random.uniform(*RENEW_EVERY)):
-            sent = (time.monotonic(), time.time())
+        while not clock.wait(self._stopping, random.uniform(*RENEW_EVERY)):
+            sent = (clock.monotonic(), clock.now())
             try:
                 self.shared.container.lease(LOCK, "renew", lease=self.lease)
             except BlobError as error:
@@ -205,7 +199,7 @@ class RunLock:
         with self._state:
             lost, (monotonic, wall), failure = self._lost, self._renewed, self._failure
         if lost is None:
-            if max(time.monotonic() - monotonic, time.time() - wall) < LEASE_SECONDS:
+            if max(clock.monotonic() - monotonic, clock.now() - wall) < LEASE_SECONDS:
                 return
             lost = f"no renewal succeeded within the lease's {LEASE_SECONDS} seconds" + (
                 f"; the last failed: {failure}" if failure else ""
@@ -215,7 +209,6 @@ class RunLock:
             f"This command lost the instance's run lock, so it stops here; another dp-instance command "
             f"may hold it now. Why: {lost}.",
             reason="lock-lost",
-            next=(Next("dp-instance status", "shows who holds the lock and where the run stands"),),
         )
 
     def release(self) -> None:
@@ -239,28 +232,30 @@ class RunLock:
 
 def unlock(session: Session, run: str) -> Result:
     """`dp-instance unlock RUN`: break the run lock's lease, only while the named run's command
-    holds it, and note who cleared it in the run's record."""
+    holds it, and note who cleared it."""
     screen = session.screen
-    screen.header("unlock", ("instance", session.instance.key), ("run", run))
+    screen.header(session.instance.key)
     shared = session.connect()
     found = held(shared)
     if found is None:
         raise failed(
-            f"Nothing holds the instance's run lock, so there's nothing to clear for run {run}.",
-            Next("dp-instance status", "shows where the instance stands"),
+            f"Nothing holds the instance's run lock, so there's nothing to clear for run {run}."
         )
     holder, etag = found
     if holder is None or holder.run != run:
-        shown = holder.describe() if holder is not None else "a command that hasn't named its run yet"
-        raise failed(f"Run {run} doesn't hold the instance's run lock: {shown} does. Nothing has changed.")
+        shown = (
+            holder.describe() if holder is not None else "a command that hasn't named its run yet"
+        )
+        raise failed(
+            f"Run {run} doesn't hold the instance's run lock: {shown} does. Nothing has changed."
+        )
     try:
         shared.container.lease(LOCK, "break", etag=etag)
     except BlobError as error:
         if error.code in ("ConditionNotMet", "LeaseNotPresentWithLeaseOperation"):
             raise failed(
                 f"The run lock changed hands while it was being cleared, so run {run} no longer holds it; "
-                "nothing has changed.",
-                Next("dp-instance status", "names who holds it now"),
+                "nothing has changed."
             ) from None
         raise shared.unavailable(error, "clear the run lock in") from None
     shared.note_unlock(run, {**session.operator, "at": now(), "holder": asdict(holder)})
@@ -268,8 +263,5 @@ def unlock(session: Session, run: str) -> Result:
         f"Cleared the run lock: {holder.describe()}. That command can't renew it now, so it stops before "
         "its next step."
     )
-    screen.blank()
-    screen.note(message, "bold green")
-    steps = (Next("dp-instance status", "shows where the instance stands and any run to resume"),)
-    screen.continuing(steps)
-    return Result("unlock", "done", message, steps, {"run": run, "holder": asdict(holder)})
+    screen.ending(NO_CHANGES, message)
+    return Result("unlock", NO_CHANGES, message, {"run": run, "holder": asdict(holder)})

@@ -9,7 +9,8 @@ from ipaddress import IPv4Network
 from pathlib import Path
 from uuid import UUID
 
-from .azure import AzureCli, CommandError
+from . import azure
+from .azure import CommandError
 
 DEFAULT_FILE = Path("bastion-vm.json")
 SCHEMA_VERSION = 2
@@ -102,8 +103,8 @@ class WorkstationConfig:
             temporary.unlink(missing_ok=True)
 
 
-def validate_context(config: WorkstationConfig, azure: AzureCli) -> None:
-    account = azure.account()
+def validate_context(config: WorkstationConfig, client: azure.AzureCli) -> None:
+    account = client.account()
     if str(account.get("tenantId", "")).casefold() != config.tenant_id.casefold():
         raise CommandError(f"Sign in to tenant {config.tenant_id} before using this configuration")
     if str(account.get("id", "")).casefold() != config.subscription_id.casefold():
@@ -122,7 +123,7 @@ def configure(path: Path, *, reconfigure: bool = False) -> None:
             "configure requires an interactive terminal; use an explicit JSON configuration for automation"
         )
     current = asdict(WorkstationConfig.load(path)) if path.exists() else {}
-    account = AzureCli().account()
+    account = azure.AzureCli().account()
     defaults = {
         "schema_version": SCHEMA_VERSION,
         "platform_instance_key": "",
@@ -152,6 +153,6 @@ def configure(path: Path, *, reconfigure: bool = False) -> None:
                 "Use a separate --file for a replacement workstation. "
                 "Keep the existing configuration until its stack has been retired."
             )
-    validate_context(config, AzureCli(subscription=config.subscription_id))
+    validate_context(config, azure.AzureCli(subscription=config.subscription_id))
     config.save(path)
     print(f"Saved {path}. No Azure changes were made. Review apply --dry-run next.")

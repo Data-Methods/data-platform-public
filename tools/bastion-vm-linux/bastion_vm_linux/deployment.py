@@ -555,8 +555,7 @@ def _check_group_cleanup(
         for item in assignments
         if str(item.get("scope", "")).casefold() == config.resource_group_id.casefold()
         and not (
-            str(item.get("principalId", "")).casefold()
-            == config.login_group_object_id.casefold()
+            str(item.get("principalId", "")).casefold() == config.login_group_object_id.casefold()
             and str(item.get("roleDefinitionId", "")).rsplit("/", 1)[-1].casefold()
             == VM_ADMIN_LOGIN_ROLE_ID
         )

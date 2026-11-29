@@ -1,17 +1,9 @@
-"""What every command shares: its options, the screen, the instance and the releases, and the
-instance's shared run record and run lock.
+"""What every command shares: options, screen, instance, releases, shared state and run lock.
 
-Every command that finds an instance first refuses one on a release before this dp-instance's
-floor. The commands that read or change the
-platform hold the run lock from start to exit, but on a first deployment, before the state
-account exists:
-until a step creates it, a run keeps its record here and takes no lock, as Terraform's state
-starts local, and from that step on it takes the lock and uploads its record so far. Only an
-account Azure Resource Manager says doesn't exist goes without the lock; one that exists and
-doesn't answer stops the command. While they hold it, the instance's stopped run is the shared
-record's unfinished run, or else an unfinished run this workstation kept before the state account
-existed: `verify` refuses while there is one, `plan`, `prepare` and the `secret` commands name
-it, and a new `apply` or prepared upgrade replaces it only after a question.
+The commands that read or change the platform hold the run lock from start to exit. The lock
+lives in the state account the initial deployment creates, so until that account exists every
+command that takes the lock refuses. A run that stopped is never carried on: each command is a
+new run.
 """
 
 from __future__ import annotations
@@ -22,18 +14,16 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import components, gitops, lock, targets, template_access
-from .instance import (
-    INFRASTRUCTURE,
-    Instance,
-    state_folder,
-    unmapped_infrastructure,
-)
-from .manifest import Manifest, Releases, read_file
-from .outcome import Next, Stop
-from .record import Record, now, runs_folder, under_way
+from . import components, gitops, lock, template_access
+from .instance import Instance, state_folder
+from .manifest import Manifest, Releases, parse
+from .outcome import Stop, failed
+from .record import Record, now
 from .screen import Screen
-from .shared import Shared, unnamed
+from .shared import CONTAINER, Shared
+
+# How a stop names a Candidate Manifest taken from the open change.
+CHANGE_MANIFEST = "the open change's candidate"
 
 
 def terminal() -> bool:
@@ -46,38 +36,10 @@ def releases_of(root: Path) -> Releases:
     return Releases(state_folder(root) / "releases.git")
 
 
-def ready(instance: Instance) -> Releases:
-    """A found instance's first step: refuse it when it's on a release before this dp-instance's
-    floor."""
-    releases = releases_of(instance.root)
-    targets.check_floor({key: item.path for key, item in instance.components.items()}, releases)
-    return releases
-
-
-def ready_for_template_access(start: Path) -> None:
-    """The same first steps for `template-access`, which also runs before the instance is mapped:
-    on the instance a map it reads names or, without one, on the Client Infrastructure Repository
-    checkout it runs in, whose folder holds the release cache."""
-    root = Instance.locate(start)
-    instance = None
-    if root is not None:
-        try:
-            instance = Instance.load(root)
-        except Stop:
-            instance = None
-    if instance is not None:
-        ready(instance)
-        return
-    checkout = unmapped_infrastructure(start.resolve())
-    if checkout is not None:
-        targets.check_floor({INFRASTRUCTURE: checkout}, releases_of(checkout.parent))
-
-
 @dataclass(frozen=True)
 class Options:
     json: bool = False
     auto_approve: bool = False
-    approvals: tuple[str, ...] = ()
 
 
 class Session:
@@ -86,19 +48,20 @@ class Session:
         self.screen = screen or Screen(json_mode=options.json, interactive=terminal())
         self.instance = Instance.find(start)
         self.instance.check()
-        # The instance's template access reaches the Git commands and component CLIs it starts.
+        # So the Git commands and component CLIs it starts use the instance's template access.
         gitops.pass_configuration(template_access.rewrites(self.instance.key, self.instance))
-        self.releases = ready(self.instance)
-        # The instance's shared run record, located from configuration, and once reached; the
-        # run lock while this command holds it, which it releases as it exits.
+        self.releases = releases_of(self.instance.root)
+        # The shared state as located from configuration, and once reached; the run lock while
+        # this command holds it.
         self._located: Shared | None = None
         self.shared: Shared | None = None
         self.lock: lock.RunLock | None = None
         self._operator: dict[str, str] | None = None
-        self._command: str | None = None
         self._held = ExitStack()
-        # The prepare runs read from the shared run record, by ID.
-        self._prepared: dict[str, Record | None] = {}
+        # The run record to upload as the command ends.
+        self._kept: Record | None = None
+        # Another command's lock and the command's verb, while the command decides whether to ask.
+        self._beside: tuple[Stop, str] | None = None
 
     @property
     def interactive(self) -> bool:
@@ -111,7 +74,7 @@ class Session:
             return str(path)
 
     def located(self) -> Shared:
-        """The instance's shared run record, located from configuration, not yet reached."""
+        """The instance's shared state, located from configuration, not yet reached."""
         if self._located is None:
             self._located = Shared.of(self.instance)
         return self._located
@@ -125,16 +88,24 @@ class Session:
         return self._operator
 
     def connect(self) -> Shared:
-        """The instance's shared run record, its container created the first time it's needed."""
+        """The instance's shared state, reached once; refuse an account without its container."""
         if self.shared is None:
             found = self.located()
-            found.ready()
+            if not found.ready():
+                raise failed(
+                    f"Container {CONTAINER} in storage account {found.location.account}, which holds "
+                    "the instance's shared state, doesn't exist: the initial deployment creates it, "
+                    f"or `{found.creation}` does. Nothing has changed."
+                )
             self.shared = found
         return self.shared
 
     def _account_ready(self) -> bool:
-        """Whether the state account exists, reaching the shared run record in it; False only
-        when Azure Resource Manager says there's no account yet."""
+        """Whether the state account exists, reaching the shared state in it.
+
+        It is False only when Azure Resource Manager says there's no account yet; any other
+        failure stops the command.
+        """
         try:
             self.connect()
         except Stop as stop:
@@ -144,120 +115,113 @@ class Session:
         return True
 
     @contextmanager
-    def locked(self, command: str) -> Iterator[None]:
-        """Hold the instance's run lock while the command runs, unless the state account doesn't
-        exist yet, and release it as the command exits."""
-        self._command = command
-        try:
-            if self._account_ready():
-                self._take_lock(None)
-            yield
-        finally:
-            self._held.close()
-            if self.shared is not None:
-                self.shared.lock = None
-            self.lock = None
+    def locked(
+        self, command: str, anyway: str | None = None, *, deferred: bool = False
+    ) -> Iterator[None]:
+        """Hold the run lock while the command runs.
 
-    def _take_lock(self, run: str | None) -> None:
-        held = lock.RunLock(self.shared, lock.Holder(self._command, run, *self._holder(), now()))
+        With ``anyway``, the command's verb, a lock another command holds is no refusal at a
+        terminal: a person who says yes runs the command without it. ``deferred`` leaves that to
+        the command, which calls `beside_lock` once it knows whether to ask. A stop or an
+        interrupt inside it is kept in the run's record, with its result. On exit, the run's log
+        and record are uploaded first, then the lock is released.
+        """
+        try:
+            if not self._account_ready():
+                raise failed(
+                    f"The instance's state account doesn't exist yet, so {command} can't take the run "
+                    "lock: the initial deployment creates it. Nothing has changed."
+                )
+            try:
+                self._take_lock(command)
+            except Stop as stop:
+                if anyway is None or stop.detail.get("reason") != "locked":
+                    raise
+                if deferred:
+                    self._beside = (stop, anyway)
+                else:
+                    self._go_on_beside(stop, anyway)
+            yield
+        except (Stop, KeyboardInterrupt) as ended:
+            # Every command that stops inside the lock ends its run recorded here, with its result.
+            kept = self._kept
+            if kept is not None and kept.status == "running":
+                said = (
+                    ended
+                    if isinstance(ended, Stop)
+                    else Stop("failed", "Interrupted.", reason="interrupted")
+                )
+                kept.result(said.ends, said.message)
+                kept.stop(said.status, said.detail.get("reason", said.status), said.message)
+            raise
+        finally:
+            try:
+                if self._kept is not None and self.shared is not None:
+                    self.shared.keep(self._kept)
+            finally:
+                # Release the lock however the upload ends, an interrupt included.
+                self._held.close()
+                if self.shared is not None:
+                    self.shared.lock = None
+                self.lock = None
+
+    def beside_lock(self, *, asked: bool) -> None:
+        """Go on beside the lock another command holds, when `locked` left it to the command:
+        asking a person at a terminal when ``asked``, else going on."""
+        if self._beside is None:
+            return
+        stop, anyway = self._beside
+        self._beside = None
+        if asked:
+            self._go_on_beside(stop, anyway)
+
+    def _go_on_beside(self, stop: Stop, anyway: str) -> None:
+        """Ask a person at a terminal whether to go on beside another command's lock, raising
+        its refusal on a no or without a terminal."""
+        if not self.interactive:
+            raise stop
+        asked = f"There is already a platform lock. {anyway} anyway?"
+        self.screen.blank()
+        if self.screen.choose([("y", anyway.split()[0].lower()), ("n", "stop")], asked) != "y":
+            raise stop
+
+    def _take_lock(self, command: str) -> None:
+        shared = self.connect()
+        held = lock.RunLock(shared, lock.Holder(command, None, *self._holder(), now()))
         self._held.callback(held.release)
         held.acquire()
-        self.lock = self.shared.lock = held
+        self.lock = shared.lock = held
         self._held.enter_context(components.guarded(held.check))
 
     def _holder(self) -> tuple[str, str]:
         return self.operator["who"], self.operator["host"]
 
-    def name(self, run: str) -> None:
-        """Name the run or record this command walks on the run lock, when it holds the lock."""
+    def name(self, run: Record) -> None:
+        """Keep the run's record: name it on the run lock, when held, and upload it as the command
+        ends.
+        """
+        self._kept = run
         if self.lock is not None:
-            self.lock.name(run)
+            self.lock.name(run.id)
 
-    def join(self, run: Record) -> None:
-        """At a step boundary of a run that started before the state account existed: once a step
-        has created it, take the lock, creating the container, and upload the record so far."""
-        if not self.located().account_exists():
-            return
-        self.connect()
-        self._take_lock(run.id)
-        run.shared, run.join = self.shared, None
-        self.shared.publish(run)
-        self.shared.name(run)
-
-    def stopped(self) -> Record | None:
-        """The instance's stopped run, in this workstation's working copy, while this command holds
-        the run lock: the one `current.json` names, or else this workstation's run that it hasn't
-        named yet, which is uploaded and named now. Before the state account exists, this
-        workstation's own."""
-        state = self.instance.state
-        if self.lock is None:
-            return unnamed(state)
-        found = self.shared.unfinished(runs_folder(state))
-        if found is not None:
-            return found
-        left = unnamed(state)
-        if left is not None:
-            self.shared.publish(left)
-            self.shared.name(left)
-        return left
-
-    def prepared(self, run: str | None) -> Record | None:
-        """A prepare run's record, as the instance's shared run record holds it, fetched into
-        this workstation's working copy: the open change's, whose preview `apply` reads."""
-        if run is None or self.shared is None:
-            return None
-        if run not in self._prepared:
-            self._prepared[run] = self.shared.fetch(run, runs_folder(self.instance.state))
-        return self._prepared[run]
+    def change(self) -> dict | None:
+        """The instance's open change, as its shared state records it."""
+        return self.shared.change() if self.shared is not None else None
 
     def candidates(self) -> list[Manifest]:
-        """The candidate manifest the open change's prepare ran, when it has one: what `main`
-        records once its pull requests are merged, from any workstation."""
-        if self.shared is None:
-            return []
-        found = self.prepared((self.shared.change() or {}).get("run"))
-        if found is None or not found.manifest_path.is_file() or found.data.get("channel") != "canary":
-            return []
+        """The Candidate Manifest the open change was prepared with, if it has one.
+
+        It is what `main` records once the change's pull requests are merged, and it is read from
+        the shared state, so any workstation has it.
+        """
+        change = self.change() or {}
+        text = change.get("manifest")
         try:
-            return [read_file(found.manifest_path)]
+            return [parse(text, str(change.get("candidate") or CHANGE_MANIFEST))] if text else []
         except Stop:
             return []
 
-    def mark_replaced(self, identifier: str, by: Record) -> None:
-        """Mark the stopped run replaced, here and in the shared run record, then make the run
-        after it the instance's unfinished run."""
-        found = under_way(self.instance.state, identifier)
-        if found is not None:
-            found.data["status"] = "replaced"
-            found.save()
-            if self.lock is not None:
-                self.shared.publish(found)
-        if self.lock is not None:
-            self.shared.name(by, replacing=identifier)
 
-    def refuse_while_stopped(self, command: str) -> None:
-        """Stop a command that reads the platform as a whole while an apply is stopped, part way
-        through; a stopped prepare changed nothing on the platform."""
-        run = self.stopped()
-        if run is None or run.kind != "apply":
-            return
-        raise Stop(
-            "failed",
-            f"Run {run.id} ({run.data['goal']}) {run.stopped_at().rstrip('.')}. Nothing has changed: "
-            f"{command} doesn't start while an apply is stopped, part way through.",
-            reason="stopped-run",
-            run=run.id,
-            next=(Next("dp-instance resume", "carries the stopped run on from where it stopped"),),
-        )
-
-    def show_stopped(self) -> None:
-        """Name the instance's stopped run, if it has one, under the command's first line."""
-        run = self.stopped()
-        if run is None:
-            return
-        self.screen.note(
-            f"Run {run.id} ({run.data['goal']}) {run.stopped_at().rstrip('.')}. dp-instance resume "
-            "carries it on.",
-            "bold orange1",
-        )
-        self.screen.emit({"event": "stopped_run", "run": run.id, "goal": run.data["goal"]})
+def who(item: dict) -> str:
+    """Who ran a command and where, as a record names them."""
+    return f"{item.get('who') or 'someone'} on {item.get('host') or 'another workstation'}"

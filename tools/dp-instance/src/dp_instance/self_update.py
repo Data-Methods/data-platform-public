@@ -1,16 +1,19 @@
-"""`dp-instance self update`: install the newest published dp-instance, or with `--to` an exact one.
+"""`dp-instance self update`: install the newest published dp-instance that runs the instance's
+platform, or with `--to` an exact one.
 
-Each published version is a `dp-instance/X.Y.Z` tag of data-platform-public, which `git ls-remote`
-lists, and uv installs from its tag. `self update` takes the newest, out of band, with nothing to
-resume. `--to` installs the published version it names, to pin it or roll back: each dp-instance
-knows only its own floor, so the version installed refuses an instance it can't read when it runs.
-In an instance folder, `--to` pins the version, so `status` names no `self update` while it's
-installed, and `self update` without `--to` clears the pin. Windows keeps a running program's
-files in use, so there dp-instance hands the install to uv in a process of its own, which waits
-for dp-instance and the launchers that started it to end, and tries again while another program,
-such as an antivirus scan, still holds a file open. Its log's last line says when the install
-has finished, and so does the window that started dp-instance, when it has one; elsewhere uv
-replaces dp-instance while it runs.
+Each published version is a `dp-instance/X.Y.Z` tag of data-platform-public, which uv installs
+from. In an instance folder, `self update` fetches the Infrastructure checkout's `origin/main` and
+takes the Platform Version its record names, so a `main` partly merged goes by Infrastructure's.
+It installs the newest published version that runs that release (`Releases.runner`), and never
+one older than the installed. Outside an instance folder it installs the newest. `--to` installs
+exactly the version it names and keeps nothing; the version it installs refuses, when it runs, a
+release it doesn't run. The command starts no run, so there is nothing to resume.
+
+Windows keeps a running program's files in use, so there dp-instance hands the install to uv in a
+process of its own. That process waits for dp-instance and the launchers that started it to end,
+and tries again while another program, such as an antivirus scan, still holds a file open. The
+last line of its log says when the install has finished, and so does the window that started
+dp-instance, when there is one. Elsewhere uv replaces dp-instance while it runs.
 """
 
 from __future__ import annotations
@@ -22,22 +25,24 @@ import tempfile
 from pathlib import Path
 
 from . import gitops, installed, manifest, processes
-from .instance import Instance, state_folder
-from .outcome import Next, Result, failed
+from .instance import Instance, SourceRecord
+from .manifest import Releases
+from .outcome import NO_CHANGES, Result, failed
 from .screen import Screen
+from .session import releases_of
 
 # Windows process creation flags: no console, and out of the console's Ctrl+C group.
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
-# The programs that start dp-instance on Windows, each in use while it runs: uv's launcher,
-# `dp-instance.exe`, and the Python of dp-instance's own tool environment.
+# The programs that start dp-instance on Windows, whose files stay in use while it runs: uv's
+# launcher and the Python of dp-instance's own tool environment.
 LAUNCHER = "dp-instance.exe"
 PYTHONS = ("python.exe", "pythonw.exe")
-# Waits, in the base Python that isn't uv's to replace, for each process named to end, then runs
-# a command with its output in a log file, starting no console window of its own. An attempt that
-# finds a file still in use, as uv's "os error 32", "5" or "1224" say, is tried again, twice. Its
-# last line, the log's too, says whether the install finished, and it writes that line in the
-# console of the process named, the one that started dp-instance, when that console is still open.
+# Runs in the base Python, which the install doesn't replace: waits for each named process to
+# end, then runs the command with its output in a log file and no console window of its own. An
+# attempt that finds a file still in use (uv's "os error 32", "5" or "1224") is tried twice more.
+# The last line says whether the install finished; it also goes to the console of the process
+# that started dp-instance, while that console is still open.
 WAITER = r"""
 import ctypes, subprocess, sys, time
 from ctypes import wintypes
@@ -86,16 +91,23 @@ if console != "0" and kernel.AttachConsole(int(console)):
 
 def published() -> list[str]:
     """Every published dp-instance version, oldest first."""
-    return manifest.tool_versions(gitops.remote_refs(manifest.RELEASES_URL, f"{manifest.TOOL_TAG_PREFIX}*"))
+    return manifest.tool_versions(
+        gitops.remote_refs(manifest.RELEASES_URL, f"{manifest.TOOL_TAG_PREFIX}*")
+    )
 
 
 def chain() -> tuple[list[int], int | None]:
-    """On Windows, this process and the launchers above it that started dp-instance, innermost
-    first: uv's `dp-instance.exe` and the Python of dp-instance's own tool environment, never any
-    other program, such as a Python harness running dp-instance. Each keeps its program file in
-    use until it ends, a moment after the one it started. Then the process that started them,
-    such as the shell, whose console stays open after dp-instance ends; None when dp-instance runs
-    with no console window, as an agent's or a service's process may, or when there's none."""
+    """On Windows, this process and the launchers that started it, innermost first, and the
+    process that started them when it has a console.
+
+    A launcher is uv's `dp-instance.exe` or the Python of dp-instance's own tool environment,
+    never another program such as a Python harness running dp-instance. Each keeps its program
+    file in use until it ends, a moment after the one it started. The process above them, such as
+    the shell, keeps its console open after dp-instance ends. It is None when there is none, or
+    when dp-instance runs with no console window, as an agent's or a service's process may.
+    """
+    if sys.platform != "win32":
+        raise OSError("The launchers are found only on Windows.")
     import ctypes
     from ctypes import wintypes
 
@@ -175,9 +187,9 @@ def chain() -> tuple[list[int], int | None]:
 def hand_off(
     command: list[str], waited: list[int], log: Path, *, console: int | None, done: str, broken: str
 ) -> subprocess.Popen:
-    """On Windows, run ``command`` once each process in ``waited`` ends, from a process of its own
-    that outlives them, with the command's output in ``log``; its last line, ``done`` or
-    ``broken``, also goes to the console of ``console``, the process that started dp-instance."""
+    """On Windows, run ``command`` from a process of its own once every process in ``waited``
+    ends, with its output in ``log``. The last line, ``done`` or ``broken``, also goes to the
+    console of ``console``, the process that started dp-instance."""
     python = Path(sys.base_prefix) / "python.exe"
     return subprocess.Popen(
         [
@@ -205,11 +217,36 @@ def windows() -> bool:
     return sys.platform == "win32"
 
 
+def main_runner(releases: Releases, record: SourceRecord | None) -> tuple[str | None, str]:
+    """The newest published dp-instance that runs the release Infrastructure's record on `main`
+    names, and that release as a sentence names it; None when it names no published release, or
+    no published dp-instance runs it."""
+    version = record.platform_version if record is not None else None
+    if record is not None and record.channel != "stable":
+        return None, f"a candidate of Platform {version}" if version else "a candidate"
+    if version is None:
+        return None, "no Platform Version"
+    if version not in releases.published():
+        return None, f"Platform {version}"
+    return releases.runner(version), f"Platform {version}"
+
+
+def _main_record(root: Path) -> SourceRecord | None:
+    """Infrastructure's record on its checkout's `origin/main`, fetched now."""
+    infrastructure = Instance.load(root).infrastructure
+    if infrastructure is None:
+        raise failed(
+            "This instance maps no Infrastructure checkout, whose main names its Platform "
+            "Version; nothing installed. `dp-instance self update --to <version>` installs a "
+            "given version."
+        )
+    gitops.remote_git("fetch", "--quiet", "origin", "main", cwd=infrastructure.path)
+    return SourceRecord.read(infrastructure.path, "refs/remotes/origin/main")
+
+
 def self_update(screen: Screen, start: Path, to: str | None) -> Result:
     own = installed.version()
     root = Instance.locate(start)
-    state = state_folder(root) if root is not None else None
-    screen.header("self update")
     screen.begin("the published versions")
     versions = published()
     if not versions:
@@ -217,31 +254,45 @@ def self_update(screen: Screen, start: Path, to: str | None) -> Result:
     newest = versions[-1]
     if to is not None and to not in versions:
         raise failed(f"dp-instance {to} isn't published. Published: {', '.join(versions)}.")
-    wanted = to or newest
-    detail = {"installed": own, "newest": newest, "target": wanted}
+    wanted: str | None = to or newest
+    what = None
+    if to is None and root is not None:
+        wanted, what = main_runner(releases_of(root), _main_record(root))
+    detail: dict[str, object] = {"installed": own, "newest": newest, "target": wanted}
     screen.blank()
     screen.labelled("Installed:", own or "a local copy, not a published version")
     screen.labelled("Newest Published:", newest)
     if to is not None:
         screen.labelled("Asked For:", to)
-    if state is not None:
-        # In an instance folder, `--to` pins the version it installs, and any other clears it.
-        if to is None:
-            installed.unpin(state)
-        else:
-            installed.pin(state, to)
-            screen.labelled("Pinned:", f"{to}, until dp-instance self update without --to")
-        detail["pinned"] = to
-    if own == wanted or (to is None and installed.at_least(own, newest)):
-        message = (
-            f"dp-instance {own} is the newest published version; nothing to install."
-            if to is None
-            else f"dp-instance {own} is installed already; nothing to install."
+    elif what is not None and wanted is not None:
+        screen.labelled(f"Runs {what}:", wanted)
+    if wanted is None:
+        message: str | None = (
+            f"main records {what}, which no published dp-instance runs. Nothing installed. "
+            "`dp-instance self update --to <version>` installs a given version."
         )
+    elif to is None and what is None and installed.at_least(own, wanted):
+        message = f"dp-instance {own} is the newest published version; nothing to install."
+    elif to is None and own == wanted:
+        message = (
+            f"dp-instance {own} is installed, and nothing newer runs {what}; nothing to install."
+        )
+    elif to is None and installed.at_least(own, wanted):
+        # The newest that runs the release is older, so this one doesn't run it.
+        message = (
+            f"dp-instance {own} doesn't run {what}, and self update never goes back. "
+            f"`dp-instance self update --to {wanted}` installs the one that does."
+        )
+    elif own == wanted:
+        message = f"dp-instance {own} is installed already; nothing to install."
+    else:
+        message = None
+    if message is not None:
         screen.end()
         screen.blank()
         screen.note(message, "bold green")
-        return Result("self update", "done", message, detail=detail)
+        return Result("self update", NO_CHANGES, message, detail=detail)
+    assert wanted is not None
     tag = manifest.tool_tag(wanted)
     arguments = ["tool", "install", "--reinstall", manifest.install_spec(tag)]
     again = manifest.install_command(tag)
@@ -263,8 +314,8 @@ def self_update(screen: Screen, start: Path, to: str | None) -> Result:
             )
         except OSError as error:
             raise failed(
-                f"The install of dp-instance {wanted} couldn't start: {error}. Nothing was installed.",
-                Next(again, f"installs dp-instance {wanted} in a new window"),
+                f"The install of dp-instance {wanted} couldn't start: {error}. Nothing was installed. "
+                f"Install it in a new window: `{again}`."
             ) from None
         detail.update(log=str(log), console=console is not None)
         message = (
@@ -276,11 +327,11 @@ def self_update(screen: Screen, start: Path, to: str | None) -> Result:
         found = processes.run("uv", *arguments, check=False)
         if not found.ok:
             raise failed(
-                f"uv couldn't install dp-instance {wanted}: {found.first_error_line()}",
-                Next(again, f"installs dp-instance {wanted} again"),
+                f"uv couldn't install dp-instance {wanted}: "
+                f"{found.first_error_line().rstrip('.')}. Run `{again}` again."
             )
         message = f"Installed dp-instance {wanted}."
     screen.end()
     screen.blank()
     screen.note(message, "bold green")
-    return Result("self update", "done", message, detail=detail)
+    return Result("self update", NO_CHANGES, message, detail=detail)

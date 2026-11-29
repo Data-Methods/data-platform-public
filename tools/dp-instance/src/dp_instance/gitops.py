@@ -1,17 +1,19 @@
-"""Git: checkouts, remotes and tags. dp-instance commits and pushes only in its own copies, and
-merges nothing; in your checkout it commits only what you say to. It fetches a Managed
-Repository's tags to read its release, and release manifests and template sources into its own
-folder. A read from a remote that fails for a moment is retried."""
+"""Git operations on checkouts, remotes and tags.
+
+dp-instance commits and pushes only in its own copies and merges nothing; in your checkout it
+commits only what you say to. A read from a remote that fails for a moment is retried."""
 
 from __future__ import annotations
 
+import hashlib
 import ntpath
 import os
 import re
 import shutil
 import stat
 import sys
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,7 +22,7 @@ from .outcome import Stop, failed
 
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 DEVELOPMENT_SUFFIX = "-dev"
-# The first Git that reads configuration from its environment, `GIT_CONFIG_COUNT`.
+# The first Git version that reads configuration from `GIT_CONFIG_COUNT` in its environment.
 CONFIGURATION_ENVIRONMENT = (2, 31)
 
 
@@ -33,12 +35,11 @@ def remote_git(
     cwd: Path | None = None,
     answer: Callable[[processes.Completed], bool] | None = None,
 ) -> processes.Completed:
-    """A Git command that reaches a remote. A failure ``answer`` accepts is the remote's answer,
-    returned as it is. Any other that looks temporary, such as a dropped connection, is retried
-    after a wait, up to three times; the last failure stops, saying whether it looked
-    temporary."""
-    # What the messages name: the command, after any `-c` setting.
-    command = arguments[2:] if arguments[:1] == ("-c",) else arguments
+    """Run a Git command that reaches a remote, retrying a failure that looks temporary. A
+    failure ``answer`` accepts is the remote's answer and is returned as it is. A temporary one,
+    such as a dropped connection, is retried after a wait, up to three times."""
+    # Messages name the Git subcommand, skipping a leading `-c` setting or `--git-dir`.
+    command = arguments[2:] if arguments[:1] in (("-c",), ("--git-dir",)) else arguments
     retried = 0
     while True:
         found = git(*arguments, cwd=cwd, check=False)
@@ -56,8 +57,8 @@ def remote_git(
 
 
 def require_configuration_environment() -> None:
-    """Git reads configuration from its environment, `GIT_CONFIG_COUNT`, from 2.31 on; an
-    older Git ignores it without a word, so it stops the command."""
+    """Stop unless Git is 2.31 or newer, the first that reads configuration from
+    `GIT_CONFIG_COUNT`; an older Git ignores it silently."""
     found = git("--version").stdout.strip()
     match = re.search(r"(\d+)\.(\d+)(?:\.\d+)?", found)
     if match is None or (int(match.group(1)), int(match.group(2))) < CONFIGURATION_ENVIRONMENT:
@@ -76,9 +77,9 @@ def pass_configuration(entries: list[tuple[str, str]]) -> None:
 
 
 def extended_length(folder: str | os.PathLike[str]) -> str:
-    """On Windows, the folder's extended-length path, `\\\\?\\C:\\...` or
-    `\\\\?\\UNC\\server\\share\\...`, which Windows' file functions take beyond 260 characters
-    whether long paths are on or off; elsewhere, the folder's path."""
+    """The folder's absolute path, in extended-length form on Windows (`\\\\?\\C:\\...` or
+    `\\\\?\\UNC\\server\\share\\...`), which Windows' file functions accept beyond 260
+    characters whether long paths are on or off."""
     if sys.platform != "win32":
         return os.path.abspath(folder)
     path = ntpath.abspath(folder)
@@ -90,12 +91,12 @@ def extended_length(folder: str | os.PathLike[str]) -> str:
 
 
 def remove(folder: Path) -> None:
-    """Remove a folder of dp-instance's own, such as a fetched source and its environment, if
-    there is one, through its extended-length path on Windows, so a file deeper than Windows'
-    260 characters goes too. Git leaves its object files read only, which Windows won't delete
-    until they're made writable."""
+    """Remove one of dp-instance's own folders, such as a fetched source and its environment, if
+    it exists. It goes through the extended-length path, so on Windows a file deeper than 260
+    characters goes too. Git's object files are read only, which Windows won't delete until they
+    are made writable."""
 
-    def writable(function, path, _):
+    def writable(function: Callable[[str], object], path: str, _: BaseException) -> None:
         os.chmod(path, stat.S_IWRITE)
         function(path)
 
@@ -115,19 +116,37 @@ def head(path: Path) -> str:
     return git("rev-parse", "HEAD", cwd=path).stdout.strip()
 
 
+def tree(path: Path, commit: str) -> str:
+    """A commit's content, whatever its time, message or signature."""
+    return git("rev-parse", f"{commit}^{{tree}}", cwd=path).stdout.strip()
+
+
 def commit_of(path: Path) -> str | None:
-    """The checked-out commit, or None in a repository with none, such as one a fetch that
-    stopped part way left."""
+    """The checked-out commit, or None in a repository with none, such as one an interrupted
+    fetch left."""
     found = git("rev-parse", "--verify", "--quiet", "HEAD^{commit}", cwd=path, check=False)
     return (found.stdout.strip() or None) if found.ok else None
 
 
+def incomplete(path: Path) -> str | None:
+    """Why a checkout isn't whole, as an interrupted clone leaves it; None when it is whole,
+    including a clone of an empty repository."""
+    if commit_of(path) is None:
+        heads = git("ls-remote", "--heads", "origin", cwd=path, check=False)
+        return None if heads.ok and not heads.stdout.strip() else "holds no commit"
+    if git("ls-files", "--deleted", "-z", cwd=path).stdout.strip("\0"):
+        return "is missing files it tracks"
+    return None
+
+
 def uncommitted(path: Path, *, untracked: bool = False) -> list[str]:
-    """The tracked files in a checkout with changes not committed yet, staged or not, and with
-    ``untracked``, the files Git doesn't track and doesn't ignore."""
+    """The tracked files in a checkout with uncommitted changes, staged or not, and with
+    ``untracked`` also the files Git neither tracks nor ignores."""
     shown = "all" if untracked else "no"
     entries = iter(
-        git("status", "--porcelain=v1", "-z", f"--untracked-files={shown}", cwd=path).stdout.split("\0")
+        git("status", "--porcelain=v1", "-z", f"--untracked-files={shown}", cwd=path).stdout.split(
+            "\0"
+        )
     )
     files = []
     for entry in entries:
@@ -164,61 +183,191 @@ def show(path: Path, revision: str, file: str) -> str | None:
     return found.stdout if found.ok else None
 
 
-def main_commit(path: Path) -> str | None:
-    """The commit of `main` as last fetched, `origin/main`, or the local `main` without one:
-    the code last merged, which is what the platform runs."""
-    for revision in ("origin/main", "main"):
-        found = git("rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}", cwd=path, check=False)
-        if found.ok:
-            return found.stdout.strip()
-    return None
+def commits(path: Path, upstream: str, head: str) -> list[str]:
+    """The commits of ``head`` that ``upstream`` doesn't reach, oldest first."""
+    listed = git("rev-list", "--reverse", f"{upstream}..{head}", cwd=path)
+    return listed.stdout.split()
 
 
-def unmerged(path: Path, upstream: str, head: str, merged: tuple[str, ...] = ()) -> list[str]:
-    """The commits of ``head`` that ``upstream`` hasn't, oldest first, merges left out. Dropped:
-    those reachable from a commit ``merged`` names, as a merged change's prepare took them; every
-    commit up to the newest at which all of ``head``'s work since its merge base with ``upstream``
-    holds there, as a squash merge of several commits leaves it; one whose change ``upstream``
-    holds by its patch, as a rebase merge leaves it; and one every file of which ``upstream``
-    already holds as the commit leaves it."""
-    found = git("merge-base", upstream, head, cwd=path, check=False)
-    base = found.stdout.strip() if found.ok else None
-    excluded = [f"^{commit}" for commit in merged]
-    listed = git(
-        "rev-list", "--reverse", "--no-merges", f"{base}..{head}" if base else head, *excluded, cwd=path
-    ).stdout.split()
-    cut = 0
-    if base is not None:
-        for index, commit in enumerate(listed):
-            if holds_since(path, upstream, base, commit):
-                cut = index + 1
-    patched = {
-        line[2:]
-        for line in git("cherry", upstream, head, cwd=path).stdout.splitlines()
-        if line.startswith("+ ")
-    }
-    return [commit for commit in listed[cut:] if commit in patched and not holds(path, upstream, commit)]
+def _patch(diff: Iterable[bytes]) -> str:
+    """A diff's name, the same for the same change wherever it is made: its exact lines but for
+    the line numbers and the blobs they are in."""
+    kept = [line for line in diff if line and not line.startswith((b"@@ ", b"index "))]
+    return hashlib.sha256(b"\n".join(kept)).hexdigest()
+
+
+# A diff's bytes, whatever the operator's Git configuration says of one.
+DIFF = (
+    *("-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false"),
+    *("diff-tree", "-p", "--binary"),
+)
+
+
+def patch(path: Path, base: str, revision: str) -> str:
+    """The patch of what ``revision`` changes since ``base``."""
+    diff = processes.output("git", *DIFF, base, revision, cwd=path)
+    if diff is None:
+        raise failed(f"git diff-tree failed in {path}.")
+    return _patch(diff.split(b"\n"))
+
+
+def patches(path: Path, commits: Sequence[str]) -> dict[str, str]:
+    """Each commit's patch, exact to the byte: Git's own patch ID leaves whitespace out."""
+    listed = "".join(f"{commit}\n" for commit in commits).encode()
+    found = processes.output("git", *DIFF, "--root", "--stdin", cwd=path, input=listed)
+    if found is None:
+        raise failed(f"git diff-tree failed in {path}.")
+    diffs: dict[str, list[bytes]] = {commit: [] for commit in commits}
+    diff: list[bytes] = []
+    names = {commit.encode(): commit for commit in commits}
+    for line in found.split(b"\n"):
+        # Each commit's diff follows its name, which no line of a diff is.
+        if line in names:
+            diff = diffs[names[line]]
+        else:
+            diff.append(line)
+    return {commit: _patch(lines) for commit, lines in diffs.items()}
+
+
+def unmerged(path: Path, upstream: str, head: str) -> list[str]:
+    """The commits of ``head`` that ``upstream`` lacks, oldest first, leaving out merge commits.
+
+    It drops commits ``upstream`` already holds some other way: every commit up to the newest at
+    which ``upstream`` holds every file they touch, as a squash merge leaves them; one whose exact
+    patch ``upstream`` has, one for one, as a rebase or a single commit's squash leaves it; and one
+    whose every file it holds as the commit leaves it. A commit that touches a file an earlier one
+    kept touches goes with it, since it may undo it.
+    """
+    listed = commits(path, upstream, head)
+    if not listed:
+        return []
+    touched = {commit: files_of(path, commit) for commit in listed}
+    differs = {commit: changed_files(path, commit, upstream) for commit in listed}
+    squashed, seen = 0, set[str]()
+    for index, commit in enumerate(listed):
+        seen |= touched[commit]
+        if not seen & differs[commit]:
+            squashed = index + 1
+    # Only a commit of `upstream` that touches one of those files can hold one of these patches.
+    paths = "".join(f"{name}\n" for name in sorted(seen))
+    limited = ("--no-merges", "--full-history", f"{head}..{upstream}", "--stdin")
+    theirs = []
+    if seen:
+        named = processes.run(
+            "git", "--literal-pathspecs", "rev-list", *limited, cwd=path, input=f"--\n{paths}"
+        )
+        theirs = named.stdout.split()
+    held = Counter(patches(path, theirs).values())
+    mine = patches(path, listed)
+    kept, undoes = [], set[str]()
+    for index, commit in enumerate(listed):
+        matched = held[mine[commit]] > 0
+        if matched:
+            held[mine[commit]] -= 1
+        same = index < squashed or matched or not touched[commit] & differs[commit]
+        if touched[commit] & undoes or not same:
+            kept.append(commit)
+            undoes |= touched[commit]
+    return kept
+
+
+def reaches(path: Path, head: str, commit: str) -> bool:
+    """Whether ``head`` holds ``commit`` itself."""
+    return git("merge-base", "--is-ancestor", commit, head, cwd=path, check=False).ok
 
 
 def changed_files(path: Path, *revisions: str) -> set[str]:
-    return set(git("diff", "--name-only", "-z", *revisions, cwd=path).stdout.split("\0")) - {""}
+    """Each file that differs; a moved file is both its old name and its new one."""
+    listed = git("diff", "--name-only", "--no-renames", "-z", *revisions, cwd=path).stdout
+    return set(listed.split("\0")) - {""}
 
 
-def holds_since(path: Path, upstream: str, base: str, commit: str) -> bool:
-    """Whether ``upstream`` holds every file changed from ``base`` to ``commit`` as ``commit``
-    leaves it."""
-    return not changed_files(path, base, commit) & changed_files(path, commit, upstream)
+def only_in_merges(path: Path, main: str, head: str, change: str) -> list[tuple[str, str]]:
+    """Each file a merge of ``head`` that ``main`` lacks changed itself, and that neither
+    ``change`` nor ``main`` holds as ``head`` does."""
+    merges = git("rev-list", "--reverse", "--merges", f"{main}..{head}", cwd=path).stdout.split()
+    differs = (
+        changed_files(path, change, head) & changed_files(path, main, head) if merges else set()
+    )
+    found = []
+    for merge in merges if differs else ():
+        each = ("diff-tree", "--no-commit-id", "-r")
+        named = git(*each, "-c", "--name-only", "-z", merge, cwd=path).stdout.split("\0")
+        for file in sorted(differs & set(named)):
+            # Git's dense diff leaves out what the merge took from either side.
+            own = git("--literal-pathspecs", *each, "--cc", "-p", merge, "--", file, cwd=path)
+            if own.stdout:
+                found.append((merge, file))
+    return found
 
 
-def holds(path: Path, upstream: str, commit: str) -> bool:
-    """Whether ``upstream`` holds every file ``commit`` changes as the commit leaves it, so
-    adding the commit to it changes nothing."""
-    changed = set(
-        git(
-            "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", commit, cwd=path
-        ).stdout.split("\0")
-    ) - {""}
-    return not changed & changed_files(path, commit, upstream)
+# What Git keeps while an operation is under way in a checkout, by the operation.
+UNDER_WAY = {
+    "rebase-merge": "a rebase",
+    "rebase-apply/rebasing": "a rebase",
+    "rebase-apply/applying": "a git am",
+    "MERGE_HEAD": "a merge",
+    "CHERRY_PICK_HEAD": "a cherry-pick",
+    "REVERT_HEAD": "a revert",
+    "sequencer": "a cherry-pick or a revert",
+}
+
+
+def under_way(path: Path) -> str | None:
+    """The operation a checkout is in the middle of, as `a rebase`, or None."""
+    for name, operation in UNDER_WAY.items():
+        kept = git("rev-parse", "--git-path", name, cwd=path).stdout.strip()
+        if (path / kept).exists():
+            return operation
+    return None
+
+
+def file_counts(path: Path, base: str, commit: str) -> dict[str, int]:
+    """How many files ``commit`` adds, changes and removes since ``base``; a moved file is one
+    added and one removed."""
+    listed = git("diff", "--name-status", "--no-renames", "-z", base, commit, cwd=path).stdout
+    letters = listed.split("\0")[::2]
+    added, removed = letters.count("A"), letters.count("D")
+    changed = sum(1 for letter in letters if letter) - added - removed
+    return {"added": added, "changed": changed, "removed": removed}
+
+
+def counts_said(counts: dict[str, int]) -> str:
+    """File counts as a line says them, without the zeros: `22 files added, 71 changed`."""
+    found = [(counts[key], key) for key in ("added", "changed", "removed") if counts[key]]
+    if not found:
+        return "no files changed"
+    (first, key), *rest = found
+    noun = "file" if first == 1 else "files"
+    return ", ".join([f"{first} {noun} {key}", *(f"{number} {words}" for number, words in rest)])
+
+
+def files_of(path: Path, commit: str) -> set[str]:
+    """Each file a commit changes."""
+    listed = git(
+        "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", commit, cwd=path
+    ).stdout
+    return set(listed.split("\0")) - {""}
+
+
+def branches(copies: Mapping[str, Path], branch: str) -> dict[str, str]:
+    """The commit each copy last fetched of a branch of its origin, where its origin has it."""
+    found = {}
+    for key, copy in copies.items():
+        name = f"refs/remotes/origin/{branch}"
+        held = git("rev-parse", "--verify", "--quiet", name, cwd=copy, check=False)
+        if held.ok:
+            found[key] = held.stdout.strip()
+    return found
+
+
+def first_parents(path: Path, base: str, head: str) -> list[tuple[str, str]]:
+    """The commits ``head`` has that ``base`` doesn't, oldest first, a merge as one; each with its
+    subject."""
+    listed = git(
+        "log", "--first-parent", "--reverse", "--format=%H %s", f"{base}..{head}", cwd=path
+    ).stdout
+    return [(line[:40], line[41:]) for line in listed.split("\n") if line]
 
 
 def run_branch(change: str) -> str:
@@ -286,9 +435,9 @@ def same_repository(first: str, second: str) -> bool:
 
 
 def counterpart_url(url: str, *, development: bool) -> str:
-    """The clone URL of a template's other repository, as the engine derives it: its
-    development repository (`<name>-dev`), or back to its release repository. An SSH host
-    alias takes the same `-dev` suffix, as template access names it."""
+    """The clone URL of a template's other repository, as the engine derives it: its Development
+    Repository (`<name>-dev`), or back to its Release Repository. An SSH host alias other than
+    github.com takes the same `-dev` suffix, as template access names it."""
     host, path = parse_repository_url(url)
     name = path.removesuffix(DEVELOPMENT_SUFFIX)
     target = name + DEVELOPMENT_SUFFIX if development else name
@@ -310,4 +459,6 @@ def fetch_commit(destination: Path, url: str, commit: str) -> None:
     if not (destination / ".git").exists():
         git("init", "--quiet", cwd=destination)
     remote_git("fetch", "--quiet", "--depth=1", "--no-tags", url, commit, cwd=destination)
-    git("-c", "advice.detachedHead=false", "checkout", "--quiet", "--force", commit, cwd=destination)
+    git(
+        "-c", "advice.detachedHead=false", "checkout", "--quiet", "--force", commit, cwd=destination
+    )

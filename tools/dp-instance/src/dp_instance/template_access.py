@@ -1,46 +1,15 @@
 """Template access: one dedicated read-only SSH key per Platform Instance and template.
 
-`setup` restores the Template Read Private Key from Key Vault or creates a new keypair with
-`ssh-keygen`; checks the local key against the vault and stores it there if it's missing;
-restricts the key file to its owner on Windows and POSIX; writes the dedicated SSH host
-alias, `dm-<instance>-<template>`, and an `Include` at the top of the user's SSH
-configuration, checking the alias uses only that key; and, for a key it has just created,
-prints the non-secret request for Data Methods. The vault is the Platform Infrastructure Key
-Vault the Client Infrastructure Repository's configuration names: the mapped one's or, before
-the instance is mapped, as at a first deployment, that of the checkout the command runs in,
-whose record and instance key it reads as a map's, refusing an `--instance` that differs.
-Before the configuration names a vault, or before Azure has it, the key stays on the
-workstation alone. With no template named, `setup`
-restores and sets up every template in the repository map whose key the vault holds, and names
-any the instance has no access to yet. `check` confirms the key, the vault match, the SSH
-configuration and, with `git ls-remote`, every mapped template's reach through its alias, naming
-each repository by its GitHub HTTPS URL.
-Canary alone also keeps a key for each development repository, under `<template>-dev`, whose
-alias the engine derives the same way: `setup --development` sets up one, and `setup` with no
-template restores each the vault holds.
+`setup` restores or creates the key, keeps its copy in the Platform Infrastructure Key Vault the
+Client Infrastructure Repository's configuration names, and writes the SSH host alias
+`<instance>-<template>`; `check` confirms them and that Git reaches each template through its
+alias. A template's development repository can have a key of its own, `<template>-dev`, which
+`setup --development` sets up.
 
-For a template whose source record names plain or HTTPS github.com, the rule sending exactly
-that URL through the alias, Git's `url.<alias URL>.insteadOf`, reaches only the Git commands
-and component CLIs dp-instance starts, through Git's environment configuration: a checkout of
-the template's own repository, such as its development repository's on a workstation that
-also develops it, keeps its own access.
-
-The SSH configuration names its files in `~/.ssh`, the `Include` relative to it and each key
-under `~`, which every OpenSSH resolves in its own home alike, Git for Windows' bundled one
-included, where a Windows absolute path reads as relative. On Windows the absolute `Include`
-of the same file follows, for Windows OpenSSH whatever `HOME` Git gives it. `setup` and
-`check` prove reach through Git itself, not only `ssh -G`; when Git still can't use an alias,
-such as with a `HOME` outside the user profile, they name the `core.sshCommand` that has Git
-run the OpenSSH they checked, and never set it themselves.
-
-A new keypair is only for an instance's first access to a template: `setup` refuses to create
-one for a template a mapped repository already reads through its alias, and says to restore
-the existing key from the Platform Infrastructure Key Vault.
-
-It never prints a private key, reads or writes only the named Key Vault secrets and never
-lists the vault; the private key passes to and from the Azure CLI in a file, one download
-telling both whether the vault holds it and what it holds. Each template is one part of the
-command, shown with its time.
+Git's `insteadOf` rules for the aliases reach only the commands dp-instance starts, so a checkout
+of a template's own repository keeps its own access. The private key is never shown, and passes
+to and from the Azure CLI only in a file, never as an argument. Only the named Key Vault secrets
+are read or written; the vault is never listed.
 """
 
 from __future__ import annotations
@@ -57,23 +26,31 @@ from pathlib import Path
 
 from rich.text import Text
 
-from . import gitops, processes
-from .instance import INFRASTRUCTURE, Instance, SourceRecord, unmapped_infrastructure
-from .outcome import Next, Result, Stop, failed
-from .screen import Screen
+from . import gitops, membership, processes
+from .instance import COMPONENTS, INFRASTRUCTURE, Instance, SourceRecord, unmapped_infrastructure
+from .outcome import ERROR, NO_CHANGES, Result, Stop, failed, naming
+from .screen import LABEL, Screen, outcome_style
 
 KEY = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 VAULT = re.compile(r"^[a-zA-Z0-9-]{3,24}$")
 FOUNDATION = Path("config/infrastructure/platform_foundation.json")
 SETUP = Path("config/infrastructure/component_setup.json")
 DEVELOPMENT = gitops.DEVELOPMENT_SUFFIX
-# A source record naming GitHub itself rather than the instance's alias, and its path.
+# A record URL naming github.com itself rather than an alias; the group is OWNER/NAME.
 GITHUB_URL = re.compile(r"(?:git@github\.com:|https://github\.com/)(.+)")
-UNMAPPED = "not checked: no mapped repository uses this template"
-# What Azure answers, reading a secret, for a vault name it may have no vault for: a name that
-# doesn't resolve, named in the error with the vault's host, or a vault it reports not found. A
-# private DNS zone without the vault's record, or no network, answers the same, so Azure Resource
-# Manager confirms it.
+NOT_CHECKED = "not checked"
+UNMAPPED = f"{NOT_CHECKED}: no mapped repository uses this template"
+# The organization that holds every Component Template Repository.
+TEMPLATES = "https://github.com/Data-Methods"
+# Said at a first access, since nothing here can see a key held on another workstation.
+# The stop reason for a Git whose ssh doesn't read the template access aliases.
+SSH_COMMAND = "ssh-command"
+ELSEWHERE = (
+    "If this instance's key is already on another workstation, run dp-instance template-access setup "
+    "there instead, which stores it in the vault, so no new key needs registering"
+)
+# Errors for a vault host name that doesn't resolve. A private DNS zone without the vault's
+# record, or no network, looks the same, so Azure Resource Manager confirms the vault is missing.
 NO_SUCH_HOST = re.compile(
     r"Name or service not known|No address associated with hostname|nodename nor servname provided"
     r"|No such host is known|\[Errno 11001\] getaddrinfo failed",
@@ -83,7 +60,9 @@ NO_SUCH_HOST = re.compile(
 
 def _key(value: str, label: str) -> str:
     if not KEY.fullmatch(value) or len(value) > 63:
-        raise failed(f"{value!r} isn't a valid {label}: lowercase letters, digits and single hyphens.")
+        raise failed(
+            f"{value!r} isn't a valid {label}: lowercase letters, digits and single hyphens."
+        )
     return value
 
 
@@ -132,10 +111,10 @@ class Access:
 
     @property
     def include_lines(self) -> list[str]:
-        """The `Include` lines setup writes first in the user's SSH configuration: the relative
-        one, which every OpenSSH resolves in its own home; on Windows also the absolute one,
-        which Windows OpenSSH reads whatever `HOME` Git gives it and Git's bundled ssh, reading
-        it as relative to `~/.ssh`, skips."""
+        """The `Include` lines setup puts first in the user's SSH configuration. Every OpenSSH
+        resolves the relative one in its own home. On Windows an absolute one follows for Windows
+        OpenSSH, whatever `HOME` Git gives it; Git's bundled ssh reads it as relative and skips
+        it."""
         lines = [f"Include {self.include}"]
         if sys.platform == "win32":
             lines.append(f'Include "{self.managed_config.as_posix()}"')
@@ -151,7 +130,8 @@ class Access:
 
     @property
     def identity(self) -> str:
-        """The private key as the SSH configuration names it: under `~`."""
+        """The private key as the SSH configuration names it: under `~`, which every OpenSSH
+        resolves in its own home, Git for Windows' bundled one included."""
         return "~/" + self.private.relative_to(Path.home()).as_posix()
 
     @property
@@ -164,7 +144,7 @@ class Access:
 
     @property
     def alias(self) -> str:
-        return f"dm-{self.instance}-{self.template}"
+        return f"{self.instance}-{self.template}"
 
     @property
     def comment(self) -> str:
@@ -181,7 +161,9 @@ def _identity() -> str:
 
 def restrict_directory(path: Path) -> None:
     if sys.platform == "win32":
-        processes.run("icacls", str(path), "/inheritance:r", "/grant:r", f"{_identity()}:(OI)(CI)(F)")
+        processes.run(
+            "icacls", str(path), "/inheritance:r", "/grant:r", f"{_identity()}:(OI)(CI)(F)"
+        )
         return
     path.chmod(stat.S_IRWXU)
 
@@ -248,14 +230,25 @@ def ensure_public(access: Access) -> None:
 def new_keypair(access: Access) -> None:
     ensure_directory(access.directory)
     processes.run(
-        "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", access.comment, "-f", str(access.private)
+        "ssh-keygen",
+        "-q",
+        "-t",
+        "ed25519",
+        "-N",
+        "",
+        "-C",
+        access.comment,
+        "-f",
+        str(access.private),
     )
     restrict_file(access.private, private=True)
     restrict_file(access.public, private=False)
 
 
 def fingerprint(access: Access) -> str:
-    fields = processes.run("ssh-keygen", "-l", "-E", "sha256", "-f", str(access.public)).stdout.split()
+    fields = processes.run(
+        "ssh-keygen", "-l", "-E", "sha256", "-f", str(access.public)
+    ).stdout.split()
     if len(fields) < 2 or not fields[1].startswith("SHA256:"):
         raise failed(f"Couldn't derive the public key's fingerprint from {access.public}.")
     return fields[1]
@@ -288,18 +281,20 @@ def secret_state(vault: str, name: str, subscription: str | None = None) -> bool
         return True
     text = found.stdout + found.stderr
     host = f"{vault.casefold()}.vault."
-    if ("VaultNotFound" in text or (host in text.casefold() and NO_SUCH_HOST.search(text))) and _no_vault(
-        vault, subscription
-    ):
+    if (
+        "VaultNotFound" in text or (host in text.casefold() and NO_SUCH_HOST.search(text))
+    ) and _no_vault(vault, subscription):
         return None
     if re.search(r"SecretNotFound|not found", text, re.IGNORECASE):
         return False
-    raise failed(f"Couldn't tell whether Key Vault secret {vault}/{name} exists: {found.first_error_line()}")
+    raise failed(
+        f"Couldn't tell whether Key Vault secret {vault}/{name} exists: {found.first_error_line()}"
+    )
 
 
 def _no_vault(vault: str, subscription: str | None) -> bool:
-    """Whether Azure Resource Manager has no vault of this name: ResourceNotFound. Any other
-    answer, the vault included, leaves it to the secret read's own failure."""
+    """Whether Azure Resource Manager reports no vault of this name. Any other answer leaves the
+    decision to the secret read's own error."""
     found = processes.run(
         "az",
         "keyvault",
@@ -316,7 +311,9 @@ def _no_vault(vault: str, subscription: str | None) -> bool:
     )
     return (
         not found.ok
-        and re.search(r"ResourceNotFound|not found within subscription", found.stdout + found.stderr)
+        and re.search(
+            r"ResourceNotFound|not found within subscription", found.stdout + found.stderr
+        )
         is not None
     )
 
@@ -330,9 +327,8 @@ def vault_has(vault: str, name: str) -> bool:
 
 
 def existing_vault(vault: str | None, name: str, subscription: str | None) -> str | None:
-    """The vault the configuration names, unless Azure has no such vault yet, as before
-    `platform_foundation` creates it: then template access works as with no vault. One secret's
-    ID read tells, and Azure Resource Manager confirms a vault it can't reach."""
+    """The vault the configuration names, or None while Azure has no such vault yet, as before
+    `platform_foundation` creates it; template access then works as with no vault."""
     return vault if vault and secret_state(vault, name, subscription) is not None else None
 
 
@@ -375,9 +371,9 @@ def _scratch(access: Access, suffix: str) -> Path:
 
 
 def vault_copy(access: Access, vault: str) -> Path | None:
-    """The vault's copy of the key, downloaded once into a scratch file beside it, which the
-    caller removes; None when the vault holds none. A key folder made for the download goes
-    again when nothing came, so it never reads as a template set up here."""
+    """The vault's copy of the key, downloaded once into a scratch file beside it that the
+    caller removes; None when the vault holds none. A key folder made only for the download is
+    removed again, so it never looks like a template set up here."""
     made = not access.directory.is_dir()
     ensure_directory(access.directory)
     fetched = _scratch(access, "download")
@@ -443,7 +439,8 @@ def _posix(path: str | Path) -> str:
 
 
 def update_managed_config(access: Access) -> None:
-    """One `Host` per key under the SSH root, each using only its key."""
+    """Rewrite the managed SSH configuration whole: one `Host` per key on this workstation, each
+    using only its key."""
     lines = ["# Managed by dp-instance template-access. Do not edit by hand."]
     for instance, template in key_folders():
         entry = Access(instance, template)
@@ -476,7 +473,9 @@ def effective_problem(access: Access, config: Path) -> str | None:
         or values.get("identitiesonly", [""])[0] != "yes"
         or identities != [_posix(access.identity)]
     ):
-        return f"the effective SSH configuration for {access.alias} doesn't use only its dedicated key"
+        return (
+            f"the effective SSH configuration for {access.alias} doesn't use only its dedicated key"
+        )
     return None
 
 
@@ -536,10 +535,9 @@ def rewrites(key: str, instance: Instance) -> list[tuple[str, str]]:
 
 
 def _rules(key: str, checkouts: dict[str, Path]) -> list[tuple[str, str]]:
-    """The rules fetching each template's record URL that names github.com itself through the
-    instance's alias, its release repository's and its development repository's, for each whose
-    key is on this workstation: Git's `url.<alias URL>.insteadOf`, as Git's environment
-    configuration takes it."""
+    """Git `insteadOf` rules sending each template's record URLs that name github.com itself
+    through the instance's alias, for its Release and Development Repositories, where this
+    workstation has the key. Git takes them through its environment configuration."""
     found = []
     for template, checkout in checkouts.items():
         try:
@@ -550,7 +548,7 @@ def _rules(key: str, checkouts: dict[str, Path]) -> list[tuple[str, str]]:
                 else []
             )
         except Stop:
-            # A record it can't read takes no rule; its own template's setup reports it.
+            # An unreadable record gets no rule; that template's own setup reports it.
             continue
         for name, url in urls:
             access = Access(key, name)
@@ -561,58 +559,37 @@ def _rules(key: str, checkouts: dict[str, Path]) -> list[tuple[str, str]]:
 
 
 def _pass_rules(key: str, start: Path) -> None:
-    """Pass the rules of the templates `_checkouts` finds, for the keys on this workstation now,
-    to the Git commands that follow."""
+    """Pass the rules for the templates `_checkouts` finds, and the keys on this workstation, to
+    the Git commands that follow."""
     gitops.pass_configuration(_rules(key, _checkouts(start)))
 
 
-def _reads_through_alias(start: Path, access: Access) -> bool:
-    """Whether a mapped repository's source record reads the template through the instance's
-    alias."""
-    return any(url.startswith(f"git@{access.alias}:") for url in _clone_urls(start, access.template))
-
-
-def _unheld(start: Path, access: Access, key_vault: str) -> tuple[str, Next]:
-    """A template whose key the vault doesn't hold: what's wrong, and what sets it up. Only when
-    neither this workstation nor a source record shows the instance's access is it a first
-    access."""
+def _unheld(access: Access, key_vault: str) -> str:
+    """A template whose key the vault doesn't hold, naming the setup that fixes it. Without the
+    key on this workstation either, it is a first access."""
     template = access.template.removesuffix(DEVELOPMENT)
     flag = " --development" if access.template.endswith(DEVELOPMENT) else ""
     command = f"dp-instance template-access setup {template}{flag}"
     if access.private.is_file():
-        return (
-            f"Key Vault {key_vault} has no secret {access.secret}",
-            Next(command, f"stores this workstation's key for {access.template} in {key_vault}"),
-        )
-    if _reads_through_alias(start, access):
-        return (
-            f"this instance reads {access.template} through {access.alias}, but neither this "
-            f"workstation nor Key Vault {key_vault} holds its key",
-            Next(command, f"on the workstation that holds the key: stores it in {key_vault}"),
-        )
+        return naming(f"Key Vault {key_vault} has no secret {access.secret}.", command)
     return (
         f"{access.template} has no template access for this instance yet: Key Vault {key_vault} holds "
-        f"no {access.secret}. Its first access creates a key, stores it in {key_vault} and prints the "
-        "request Data Methods registers",
-        Next(command, f"creates this instance's first key for {access.template}"),
+        f"no {access.secret}. Its first access, `{command}`, creates a key, stores it in "
+        f"{key_vault} and prints the request Data Methods registers. {ELSEWHERE}."
     )
 
 
-def ssh_command() -> Next:
+def ssh_command() -> str:
     """The command that has Git run the OpenSSH `setup` checks the aliases with; it's named,
     never run."""
     path = Path(processes.executable("ssh")).as_posix()
     value = f"'{path}'" if " " in path else path
-    return Next(
-        f'git config --global core.sshCommand "{value}"',
-        "has Git run the OpenSSH that reads the template access aliases",
-    )
+    return f'git config --global core.sshCommand "{value}"'
 
 
 def reach(access: Access, url: str) -> str:
-    """That Git reaches the record's ``url`` through the alias, after its own rules and with
-    the ssh it runs, naming the repository by its GitHub HTTPS URL, the alias's host, whichever
-    form the record names it in."""
+    """A note that Git reaches ``url`` through the alias, with its own rules and the ssh it runs,
+    naming the repository by its GitHub HTTPS URL whatever form the record uses."""
     prefix = f"git@{access.alias}:"
     through = gitops.git("ls-remote", "--get-url", url).stdout.strip()
     if not through.startswith(prefix):
@@ -621,11 +598,17 @@ def reach(access: Access, url: str) -> str:
     found = gitops.git("ls-remote", url, "HEAD", check=False)
     if found.ok:
         return f"https://github.com/{through.removeprefix(prefix)} answers through {access.alias}"
-    if re.search(f"could not resolve hostname {re.escape(access.alias)}", found.stderr, re.IGNORECASE):
-        raise failed(
-            f"Git can't use {access.alias}: the ssh Git runs doesn't read the SSH configuration "
-            "that names it",
-            ssh_command(),
+    if re.search(
+        f"could not resolve hostname {re.escape(access.alias)}", found.stderr, re.IGNORECASE
+    ):
+        raise Stop(
+            "failed",
+            naming(
+                f"Git can't use {access.alias}: the ssh Git runs doesn't read the SSH configuration "
+                "that names it.",
+                ssh_command(),
+            ),
+            reason=SSH_COMMAND,
         )
     raise failed(f"{url} doesn't answer: {found.first_error_line()}")
 
@@ -634,9 +617,8 @@ def reach(access: Access, url: str) -> str:
 
 
 def _infrastructure(start: Path) -> Path | None:
-    """The Client Infrastructure Repository whose configuration names the vault: the mapped one,
-    or, with no map yet, such as at a first deployment before the repository has a remote to map,
-    the checkout the command runs in, when it is one."""
+    """The Client Infrastructure Repository whose configuration names the vault: the mapped one
+    or, with no map yet, as at a first deployment, the checkout the command runs in."""
     try:
         mapped = Instance.find(start).infrastructure
     except Stop:
@@ -670,39 +652,10 @@ def _subscription(start: Path) -> str | None:
     return _configured(start, SETUP, "subscription_id")
 
 
-def _refuse_a_second_key(
-    start: Path, access: Access, template: str, development: bool, key_vault: str | None
-) -> None:
-    """A new keypair is only for an instance's first access to a template: one a mapped
-    repository already reads through its alias has a key, and a new one would need registering
-    again."""
-    if not _reads_through_alias(start, access):
-        return
-    command = f"dp-instance template-access setup {template}" + (" --development" if development else "")
-    if key_vault:
-        raise failed(
-            f"This instance already reads {access.template} through {access.alias}, so its key exists, "
-            f"but neither this workstation nor Key Vault {key_vault} holds it; a new one would need "
-            "registering again. Nothing was created.",
-            Next(command, "on the workstation that holds the key: stores it in the vault"),
-        )
-    raise failed(
-        f"This instance already reads {access.template} through {access.alias}, so its key exists, in the "
-        "Platform Infrastructure Key Vault; a new one would need registering again. Nothing was created.",
-        Next(
-            command,
-            "restores the instance's key and its SSH host alias, once .dp-instance/repositories.json maps "
-            "the Client "
-            f"Infrastructure Repository, whose {FOUNDATION.as_posix()} names the vault",
-        ),
-    )
-
-
 def _instance_key(given: str | None, start: Path) -> str:
     """The Platform Instance Key: the one `--instance` names, else the map's or, before the
-    instance is mapped, the one the Client Infrastructure Repository checkout the command runs in
-    records, whose vault this command reads. A checkout another instance's key names is refused,
-    so no instance's key goes to another's vault."""
+    instance is mapped, the one the checkout the command runs in records. An `--instance` that
+    differs from that record is refused, so no instance's key goes to another's vault."""
     named = _key(given, "Platform Instance Key") if given else None
     try:
         mapped = Instance.find(start).key
@@ -717,9 +670,12 @@ def _instance_key(given: str | None, start: Path) -> str:
             f"--instance names {named}, but this Client Infrastructure Repository's "
             f"{SETUP.as_posix()} records {recorded}; nothing changed."
         )
-    if named or recorded:
-        return named or recorded
-    raise failed("Name the Platform Instance with --instance, or run this in a mapped instance folder.")
+    found_key = named or recorded
+    if found_key:
+        return found_key
+    raise failed(
+        "Name the Platform Instance with --instance, or run this in a mapped instance folder."
+    )
 
 
 @dataclass
@@ -731,11 +687,10 @@ class Report:
     done: list[str] = field(default_factory=list)
     reach: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
-    next: list[Next] = field(default_factory=list)
     created: bool = False
     public: str | None = None
     fingerprint: str | None = None
-    # How long its setup took.
+    # How long its setup took, in seconds.
     seconds: float = 0.0
 
     @property
@@ -765,11 +720,9 @@ def setup(
     instance: str | None,
     development: bool,
 ) -> Result:
-    """One template's access, or, with none named, every template's in the repository map whose
-    key the vault holds, with each development repository's key the vault holds. The vault is
-    the one the Client Infrastructure Repository's configuration names, the mapped one's or,
-    before the instance is mapped, the checkout's setup runs in; without one, or before the vault
-    exists, setup keeps the key on this workstation alone."""
+    """Set up one template's access or, with none named, every mapped template's whose key the
+    vault holds, development keys included. Without a configured vault, or before Azure has it,
+    the key stays on this workstation alone."""
     if template is not None:
         template = _key(template, "Template Repository Key")
     if development and template is None:
@@ -788,23 +741,27 @@ def setup(
         *(("az",) if key_vault else ()),
     ):
         processes.executable(tool)
-    if every is None:
+    if template:
         started = time.monotonic()
         access = Access(key, template + (DEVELOPMENT if development else ""))
         held = secret_state(key_vault, access.secret, _subscription(start)) if key_vault else None
         if held is None:
             key_vault = None
-        copy = vault_copy(access, key_vault) if held else None
+        copy = vault_copy(access, key_vault) if held and key_vault else None
         if held and copy is None:
             # Never a new key over one the vault holds.
             raise failed(
                 f"Key Vault {key_vault} holds {access.secret}, but downloading it found nothing; nothing "
                 "changed. Run the command again."
             )
-        report = _set_up(start, access, template, key_vault=key_vault, copy=copy, development=development)
+        report = _set_up(
+            start, access, template, key_vault=key_vault, copy=copy, development=development
+        )
         report.seconds = time.monotonic() - started
         reports = [report]
     else:
+        # `_every_template` refuses a setup of every template without a vault.
+        assert every is not None and key_vault is not None
         reports = [report for name in every for report in _restore(start, key, name, key_vault)]
     _show(screen, key, reports, single=every is None, key_vault=key_vault)
 
@@ -815,51 +772,58 @@ def setup(
     )
     failing = [report.access.template for report in reports if report.problems]
     if failing:
-        steps = tuple(dict.fromkeys(item for report in reports for item in report.next))
-        if steps:
-            screen.continuing(steps)
-        return Result(
-            "template-access setup",
-            "failed",
-            f"Template access has problems for {', '.join(failing)}.",
-            steps,
-            {"instance": key, **detail},
-        )
-    steps = (
-        Next(
-            "dp-instance template-access check",
-            "checks the new key's access once Data Methods registers it"
-            if any(report.created for report in reports)
-            else "checks each key, its vault copy and Git reaching its template",
-        ),
-    )
-    screen.continuing(steps)
-    return Result(
-        "template-access setup",
-        "done",
-        "Template access is set up locally.",
-        steps,
-        {"instance": key, **detail},
-    )
+        message = f"Template access has problems for {', '.join(failing)}."
+        screen.ending(ERROR, message)
+        return Result("template-access setup", ERROR, message, {"instance": key, **detail})
+    message = "Template access is set up locally."
+    screen.ending(NO_CHANGES, message)
+    return Result("template-access setup", NO_CHANGES, message, {"instance": key, **detail})
 
 
-def _status_next(start: Path) -> tuple[Next, ...]:
-    """What comes after template access with no problems, in a mapped instance folder."""
-    if not _mapped_templates(start):
-        return ()
-    return (Next("dp-instance status", "shows where the instance stands and names what comes next"),)
+def store(screen: Screen, start: Path, instance: str) -> None:
+    """Keep a copy of each template key this workstation holds for the instance's mapped
+    templates in the Platform Infrastructure Key Vault, as setup does; a key the vault holds
+    already must match."""
+    key_vault = _configured_vault(start)
+    if key_vault is None:
+        raise failed(f"{FOUNDATION.as_posix()} names no Platform Infrastructure Key Vault.")
+    subscription = _subscription(start)
+    for template in _mapped_templates(start):
+        for development in (False, True):
+            access = Access(instance, template + (DEVELOPMENT if development else ""))
+            if not access.private.is_file():
+                continue
+            held = secret_state(key_vault, access.secret, subscription)
+            if held is None:
+                raise failed(
+                    f"Key Vault {key_vault}, which {FOUNDATION.as_posix()} names, doesn't exist."
+                )
+            copy = vault_copy(access, key_vault) if held else None
+            if held and copy is None:
+                raise failed(
+                    f"Key Vault {key_vault} holds {access.secret}, but downloading it found nothing. "
+                    "Run the command again."
+                )
+            try:
+                done, _ = _key_files(access, key_vault=key_vault, copy=copy)
+            finally:
+                if copy is not None:
+                    copy.unlink(missing_ok=True)
+            if done:
+                screen.blank()
+            for line in done:
+                screen.note(line)
 
 
 def _every_template(start: Path, key: str, key_vault: str | None) -> list[str]:
-    """With no template named: every template the repository map holds, restored from the vault,
-    which must exist."""
+    """Every template the repository map holds, for a setup that names none; the vault to restore
+    them from must exist."""
     if not key_vault:
         raise failed(
             "Name a template, or run this in the instance folder once .dp-instance/repositories.json maps "
             "the Client "
             f"Infrastructure Repository, whose {FOUNDATION.as_posix()} names the Platform Infrastructure "
-            "Key Vault to restore every template's key from.",
-            Next("dp-instance template-access setup <template>", "sets up one template's access"),
+            "Key Vault to restore every template's key from."
         )
     templates = _mapped_templates(start)
     if not templates:
@@ -870,35 +834,57 @@ def _every_template(start: Path, key: str, key_vault: str | None) -> list[str]:
     if existing_vault(key_vault, Access(key, templates[0]).secret, _subscription(start)) is None:
         raise failed(
             f"Key Vault {key_vault}, which {FOUNDATION.as_posix()} names, doesn't exist yet, so there are "
-            "no keys to restore from it.",
-            Next("dp-instance template-access setup <template>", "sets up one template's access"),
+            "no keys to restore from it."
         )
     return templates
 
 
 def _restore(start: Path, instance: str, template: str, key_vault: str) -> list[Report]:
-    """One template of a setup for every template, from the vault: its release repository key,
-    set up when the vault holds it and otherwise named with what sets it up, and its development
-    repository key when the vault holds one, as only Data Methods' own pre-release instance's
-    does."""
+    """Restore one template's keys from the vault, for a setup of every template.
+
+    The key the instance reads the template with is its release repository's, or on candidate
+    commits its development repository's: that one is set up from the vault or, for a
+    development key, from this workstation, and when neither holds it the setup that fixes it is
+    reported. The other key is set up only when the vault holds one.
+    """
+    candidate = _on_candidate(start, template)
     reports = []
     for development in (False, True):
         started = time.monotonic()
         access = Access(instance, template + (DEVELOPMENT if development else ""))
+        needed = development == candidate
         try:
             copy = vault_copy(access, key_vault)
-            if copy is not None:
+            if copy is not None or (development and candidate and access.private.is_file()):
                 reports.append(
-                    _set_up(start, access, template, key_vault=key_vault, copy=copy, development=development)
+                    _set_up(
+                        start,
+                        access,
+                        template,
+                        key_vault=key_vault,
+                        copy=copy,
+                        development=development,
+                    )
                 )
-            elif not development:
-                problem, step = _unheld(start, access, key_vault)
-                reports.append(Report(access, template, problems=[problem], next=[step]))
+            elif needed:
+                reports.append(Report(access, template, problems=[_unheld(access, key_vault)]))
         except Stop as stop:
-            reports.append(Report(access, template, problems=[stop.message], next=list(stop.next)))
+            reports.append(Report(access, template, problems=[stop.message]))
         if reports and reports[-1].access == access:
             reports[-1].seconds = time.monotonic() - started
     return reports
+
+
+def _on_candidate(start: Path, template: str) -> bool:
+    """Whether the instance reads ``template`` on candidate commits, from its development
+    repository."""
+    checkout = _checkouts(start).get(template)
+    try:
+        recorded = SourceRecord.read(checkout) if checkout is not None else None
+    except Stop:
+        # The setup that reads it reports it, against this template alone; a check stops on it.
+        return False
+    return recorded is not None and recorded.channel != "stable"
 
 
 def _set_up(
@@ -910,13 +896,11 @@ def _set_up(
     copy: Path | None,
     development: bool,
 ) -> Report:
-    """The key, its vault copy and the SSH host alias for one template, and Git reaching it
-    through the alias once the key can be registered. ``copy`` is the vault's copy of the key,
-    downloaded once, which this removes."""
+    """Set up one template's key, its vault copy and its SSH host alias, then check Git reaches
+    it unless the key is new and not yet registered. It removes ``copy``, the vault's downloaded
+    copy of the key."""
     try:
-        done, created = _key_files(
-            start, access, template, key_vault=key_vault, copy=copy, development=development
-        )
+        done, created = _key_files(access, key_vault=key_vault, copy=copy)
     finally:
         if copy is not None:
             copy.unlink(missing_ok=True)
@@ -934,7 +918,7 @@ def _set_up(
     if not urls:
         report.reach.append(UNMAPPED)
     elif created:
-        report.reach.append("not checked until Data Methods registers the new key")
+        report.reach.append(f"{NOT_CHECKED} until Data Methods registers the new key")
     else:
         _pass_rules(access.instance, start)
         for url in urls:
@@ -942,34 +926,27 @@ def _set_up(
                 report.reach.append(reach(access, url))
             except Stop as stop:
                 report.problems.append(stop.message)
-                report.next.extend(stop.next)
     return report
 
 
 def _key_files(
-    start: Path,
-    access: Access,
-    template: str,
-    *,
-    key_vault: str | None,
-    copy: Path | None,
-    development: bool,
+    access: Access, *, key_vault: str | None, copy: Path | None
 ) -> tuple[list[str], bool]:
     """Restore or create the Template Read Private Key and keep its vault copy, ``copy`` when
     the vault holds one: what was done, and whether the key is new."""
     local = access.private.is_file()
-    if not local and copy is None:
-        _refuse_a_second_key(start, access, template, development, key_vault)
     lines: list[str] = []
     created = False
     ensure_directory(access.ssh_root)
     ensure_directory(access.directory)
     if not local and copy is not None:
         restore_from(access, copy)
-        lines.append(f"Restored the Template Read Private Key from Key Vault secret {access.secret}.")
+        lines.append(
+            f"Restored the Template Read Private Key from Key Vault secret {access.secret}."
+        )
     elif not local:
         new_keypair(access)
-        lines.append("Created a new Template Read Keypair.")
+        lines.append(f"Created a new Template Read Keypair. {ELSEWHERE}.")
         created = True
 
     restrict_file(access.private, private=True)
@@ -984,7 +961,9 @@ def _key_files(
             lines.append(f"The local key matches Key Vault secret {access.secret}.")
         else:
             save_to_vault(access, key_vault)
-            lines.append(f"Stored the Template Read Private Key in Key Vault secret {access.secret}.")
+            lines.append(
+                f"Stored the Template Read Private Key in Key Vault secret {access.secret}."
+            )
     return lines, created
 
 
@@ -997,40 +976,59 @@ def _show(
     key_vault: str | None,
 ) -> None:
     """Each template's setup; the request to register a key only for one setup just created."""
-    rows = [("instance", instance)] + ([("template", reports[0].access.template)] if single else [])
-    screen.header("template-access setup", *rows)
+    screen.header(instance)
     for report in reports:
         screen.blank()
         if not single:
-            screen.labelled("Template:", Text(report.access.template, style="bold"))
+            screen.print(Text(report.access.template, style="bold"))
         for line in report.done:
             screen.note(line)
+        labelled: list[tuple[str, str | Text]] = []
         if report.public is not None:
-            screen.labelled("Private Key:", str(report.access.private))
-            screen.labelled(
-                "Key Vault Secret:",
-                f"{key_vault}/{report.access.secret}"
-                if key_vault
-                else "not stored yet: a later setup stores it, once the Client Infrastructure Repository's "
-                "configuration names the Platform Infrastructure Key Vault and the vault exists",
-            )
-            screen.labelled("SSH Host Alias:", report.access.alias)
-        for text in report.reach:
-            screen.labelled("Reach:", text)
-        for text in report.problems:
-            screen.labelled("Problem:", text, "bold red")
+            labelled += [
+                ("Private key:", str(report.access.private)),
+                (
+                    "Key Vault secret:",
+                    f"{key_vault}/{report.access.secret}"
+                    if key_vault
+                    else "not stored yet: a later setup stores it, once the Client Infrastructure "
+                    "Repository's configuration names the Platform Infrastructure Key Vault and "
+                    "the vault exists",
+                ),
+                ("SSH host alias:", report.access.alias),
+            ]
+        # Reach that passed needs no reading; reach not checked says why.
+        labelled += [("Reach:", text) for text in report.reach if text.startswith(NOT_CHECKED)]
+        labelled += [("Problem:", text) for text in report.problems]
+        if labelled:
+            if report.done:
+                screen.blank()
+            screen.aligned_labels(labelled)
         if report.created:
-            screen.blank()
-            screen.print(Text("Send this non-secret request to Data Methods:", style="bold"))
-            screen.labelled("Platform Instance Key:", instance)
-            screen.labelled(
-                "Template Repository Key:",
-                report.template + (" (development repository)" if report.development else ""),
-            )
-            screen.labelled("Template Read Public Key:", report.public)
-            screen.labelled("Fingerprint:", report.fingerprint)
-            screen.note("Data Methods registers the key on that repository and returns its SSH clone URL.")
+            # A key setup just created has its public key and fingerprint read.
+            assert report.public is not None and report.fingerprint is not None
+            show_request(screen, report.access, report.public, report.fingerprint)
         screen.ended(report.access.template, report.seconds)
+
+
+def show_request(screen: Screen, access: Access, public: str, found: str) -> None:
+    """The non-secret request Data Methods registers a new key by."""
+    template = access.template.removesuffix(DEVELOPMENT)
+    development = access.template.endswith(DEVELOPMENT)
+    screen.blank()
+    screen.print(Text("Send this non-secret request to Data Methods:", style="bold"))
+    screen.aligned_labels(
+        [
+            ("Platform Instance Key:", access.instance),
+            (
+                "Template Repository Key:",
+                template + (" (development repository)" if development else ""),
+            ),
+            ("Template Read Public Key:", public),
+            ("Fingerprint:", found),
+        ]
+    )
+    screen.note("Data Methods registers the key on that repository and returns its SSH clone URL.")
 
 
 def _checkouts(start: Path) -> dict[str, Path]:
@@ -1045,14 +1043,31 @@ def _checkouts(start: Path) -> dict[str, Path]:
 
 
 def _clone_urls(start: Path, template: str) -> list[str]:
-    """The clone URLs a Component Repository `_checkouts` finds records for this template's
-    access."""
+    """The clone URL this template's Component Repository records, when `_checkouts` finds
+    one."""
     base = template.removesuffix(DEVELOPMENT)
     checkout = _checkouts(start).get(base)
     record = SourceRecord.read(checkout) if checkout is not None else None
     if record is None or record.template != base:
         return []
     return [record.development_url if template.endswith(DEVELOPMENT) else record.release_url]
+
+
+def template_url(template: str) -> str:
+    """A template repository's plain GitHub address by its key, `<template>-dev` naming its
+    development repository."""
+    base = template.removesuffix(DEVELOPMENT)
+    suffix = DEVELOPMENT if template.endswith(DEVELOPMENT) else ""
+    return f"{TEMPLATES}/{base}-template{suffix}.git"
+
+
+def _listed_templates(start: Path) -> set[str]:
+    """The templates the Membership List names, in the Client Infrastructure Repository
+    `_infrastructure` finds; none without one."""
+    infrastructure = _infrastructure(start.resolve())
+    if infrastructure is None or not (infrastructure / COMPONENTS).is_file():
+        return set()
+    return {member["template"] for member in membership.members(infrastructure).values()}
 
 
 def _mapped_templates(start: Path) -> list[str]:
@@ -1063,41 +1078,180 @@ def _mapped_templates(start: Path) -> list[str]:
         return []
 
 
-def _repairs(start: Path, templates: list[str], key_vault: str | None) -> list[Next]:
-    """What sets these templates' access up again: one setup from the vault for the mapped
-    templates, and setup by name for any other."""
+def _repairs(start: Path, templates: list[str], key_vault: str | None) -> str:
+    """The sentence naming the setup that repairs these templates' access: one from the vault for
+    mapped templates, else setup by name; empty for none."""
+    if not templates:
+        return ""
     mapped = set(_mapped_templates(start))
-    restorable = bool(key_vault) and any(name.removesuffix(DEVELOPMENT) in mapped for name in templates)
-    steps = (
-        [
-            Next(
-                "dp-instance template-access setup",
-                "restores each mapped template's keys from the vault and sets up their access again",
-            )
-        ]
-        if restorable
-        else []
-    )
-    if not key_vault or any(name.removesuffix(DEVELOPMENT) not in mapped for name in templates):
-        steps.append(
-            Next(
-                "dp-instance template-access setup <template>",
-                "repairs the key, the vault copy and the SSH configuration",
-            )
-        )
-    return steps
+    if key_vault and all(name.removesuffix(DEVELOPMENT) in mapped for name in templates):
+        return " `dp-instance template-access setup` repairs them from the vault."
+    return " `dp-instance template-access setup <template>` repairs each."
 
 
-def _no_access_yet(start: Path, access: Access, key_vault: str | None) -> tuple[str, Next] | None:
-    """A template the instance has no access to yet: no key here, no source record naming its
-    alias, and none in the vault the configuration names. Its first access."""
-    if not key_vault or access.private.is_file() or _reads_through_alias(start, access):
+def _no_access_yet(start: Path, access: Access, key_vault: str | None) -> str | None:
+    """The problem, naming its first-access setup, for a template the instance has no access to yet: no
+    key here, and none in the configured vault."""
+    if not key_vault or access.private.is_file():
         return None
     try:
         held = vault_has(key_vault, access.secret)
     except Stop:
         return None
-    return None if held else _unheld(start, access, key_vault)
+    return None if held else _unheld(access, key_vault)
+
+
+@dataclass
+class _Checked:
+    """What check found for one template's access."""
+
+    access: Access
+    checks: list[tuple[str, str]] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    # Each problem with the label of the check it failed, if any, as the screen shows it.
+    failed: list[tuple[str, str]] = field(default_factory=list)
+    # How many problems name the command that fixes them.
+    fixed: int = 0
+
+    @property
+    def repairs(self) -> bool:
+        """Whether some problem names no command of its own, so setup must repair it."""
+        return len(self.problems) > self.fixed
+
+    def fail(self, label: str, *problems: str) -> None:
+        """Record problems found by the check ``label`` names."""
+        self.problems += problems
+        self.failed += [(label, problem) for problem in problems]
+
+    def describe(self) -> dict:
+        """Its checks and problems, as the JSON names them."""
+        return {
+            "template": self.access.template,
+            "alias": self.access.alias,
+            "problems": self.problems,
+            "checks": [text for _, text in self.checks],
+        }
+
+
+def _templates(start: Path, key: str, template: str | None) -> list[str]:
+    """The template named, else every one with a key here, and the key the instance reads each
+    mapped or listed template with."""
+    if template:
+        return [_key(template, "Template Repository Key")]
+    local = {name for instance, name in key_folders() if instance == key}
+    members = set(_mapped_templates(start)) | _listed_templates(start)
+    read = {name + (DEVELOPMENT if _on_candidate(start, name) else "") for name in members}
+    return sorted(local | read)
+
+
+def _reached(start: Path, key: str, templates: list[str]) -> dict[str, list[str]]:
+    """The URLs each template's key is checked against, with Git given the rules reaching them."""
+    # A template with no recorded URL is checked at its plain GitHub address, through a rule of
+    # its own.
+    recorded = {name: _clone_urls(start, name) for name in templates}
+    reached = {name: urls or [template_url(name)] for name, urls in recorded.items()}
+    own = [
+        (f"url.{alias_url(Access(key, name), url)}.insteadOf", url)
+        for name, urls in reached.items()
+        if not recorded[name] and Access(key, name).private.is_file()
+        for url in urls
+    ]
+    gitops.pass_configuration([*_rules(key, _checkouts(start)), *own])
+    return reached
+
+
+def _key_problems(access: Access) -> list[str]:
+    """What's wrong with the public key beside the private key, if anything."""
+    try:
+        derived = derived_public(access.private)
+        if (
+            not access.public.is_file()
+            or public_identity(access.public.read_text(encoding="utf-8"), str(access.public))
+            != derived
+        ):
+            return [f"{access.public} doesn't match the private key"]
+    except Stop as stop:
+        return [stop.message]
+    return []
+
+
+def _vault_problems(access: Access, key_vault: str) -> list[str]:
+    """What's wrong with the key's copy in the vault, if anything."""
+    try:
+        copy = vault_copy(access, key_vault)
+        if copy is None:
+            return [f"Key Vault {key_vault} has no secret {access.secret}"]
+        try:
+            matches = same_key(access.private, copy)
+        finally:
+            copy.unlink(missing_ok=True)
+        if not matches:
+            return [f"the local key and Key Vault secret {access.secret} don't match"]
+    except Stop as stop:
+        return [stop.message]
+    return []
+
+
+def _has_include(access: Access) -> bool:
+    """Whether the user's SSH configuration includes the managed one."""
+    return access.user_config.is_file() and any(
+        _posix(match.group(1).strip()) == _posix(access.include)
+        for match in re.finditer(
+            r"(?im)^\s*include\s+(.+?)\s*$", access.user_config.read_text(encoding="utf-8")
+        )
+    )
+
+
+def _check_template(
+    start: Path, key: str, name: str, urls: list[str], key_vault: str | None
+) -> _Checked:
+    """One template's key, its vault copy, its SSH configuration and its reach at ``urls``."""
+    access = Access(key, name)
+    first = _no_access_yet(start, access, key_vault)
+    if first is not None:
+        checked = _Checked(access, fixed=1)
+        checked.fail("", first)
+        return checked
+    checked = _Checked(access)
+    if not access.private.is_file():
+        checked.fail("Key:", f"no private key at {access.private}")
+    else:
+        key_problems = _key_problems(access)
+        checked.fail("Key:", *key_problems)
+        if not key_problems:
+            checked.checks.append(("Key:", f"{access.private} and its public key match"))
+        if sys.platform != "win32" and access.private.stat().st_mode & 0o077:
+            checked.fail("Key:", f"{access.private} can be read by other users")
+        if key_vault and not checked.problems:
+            vault_problems = _vault_problems(access, key_vault)
+            checked.fail("Vault:", *vault_problems)
+            if not vault_problems:
+                checked.checks.append(("Vault:", f"{key_vault}/{access.secret} matches"))
+    problem = (
+        effective_problem(access, access.user_config)
+        if _has_include(access)
+        else f"the SSH configuration has no Include {access.include}"
+    )
+    if problem:
+        checked.fail("SSH:", problem)
+    else:
+        checked.checks.append(("SSH:", f"{access.alias} uses only its dedicated key"))
+    for url in urls if access.private.is_file() else ():
+        try:
+            checked.checks.append(("Reach:", reach(access, url)))
+        except Stop as stop:
+            checked.fail("Reach:", stop.message)
+            checked.fixed += stop.detail.get("reason") == SSH_COMMAND
+    return checked
+
+
+def _show_checked(screen: Screen, checked: _Checked) -> None:
+    """A template whose access has problems: its name, then each problem by the check it failed."""
+    screen.print(
+        Text.assemble((checked.access.template, "bold"), ("   failed", outcome_style("failed")))
+    )
+    for label, text in checked.failed:
+        screen.print(Text.assemble("- ", (f"{label} " if label else "", LABEL), text))
 
 
 def check(
@@ -1107,135 +1261,40 @@ def check(
     *,
     instance: str | None,
 ) -> Result:
-    """Every template's access set up here or mapped, or the one named, a development
-    repository's key by its name, `<template>-dev`; each key against its copy in the vault the
-    Client Infrastructure Repository's configuration names, when there's one."""
+    """Check the named template's access, or every template's with a key here and the key the
+    instance reads each mapped or listed template with. A development repository's key is named
+    `<template>-dev`."""
     key = _instance_key(instance, start)
-    if template:
-        templates = [_key(template, "Template Repository Key")]
-    else:
-        local = {template for instance, template in key_folders() if instance == key}
-        templates = sorted(local | set(_mapped_templates(start)))
+    templates = _templates(start, key, template)
     if not templates:
         raise failed(
-            f"No template access is set up for {key} on this workstation.",
-            Next("dp-instance template-access setup <template>", "sets it up"),
+            f"No template access is set up for {key} on this workstation. Run "
+            "`dp-instance template-access setup <template>`."
         )
     key_vault = existing_vault(
         _configured_vault(start), Access(key, templates[0]).secret, _subscription(start)
     )
-    screen.header("template-access check", ("instance", key))
-    _pass_rules(key, start)
-    report = []
-    # The commands a problem names for itself, and the templates whose problems setup repairs.
-    fixes: list[Next] = []
-    repair: list[str] = []
+    screen.header(key)
+    reached = _reached(start, key, templates)
+    found: list[_Checked] = []
     for name in templates:
         screen.begin(name)
-        access = Access(key, name)
-        first = _no_access_yet(start, access, key_vault)
-        if first is not None:
-            problem, step = first
-            fixes.append(step)
-            screen.blank()
-            screen.labelled("Template:", Text(name, style="bold"))
-            screen.labelled("Problem:", problem, "bold red")
-            report.append({"template": name, "alias": access.alias, "problems": [problem], "checks": []})
-            continue
-        problems: list[str] = []
-        checks: list[tuple[str, str]] = []
-        if not access.private.is_file():
-            problems.append(f"no private key at {access.private}")
-        else:
-            try:
-                derived = derived_public(access.private)
-                if (
-                    not access.public.is_file()
-                    or public_identity(access.public.read_text(encoding="utf-8"), str(access.public))
-                    != derived
-                ):
-                    problems.append(f"{access.public} doesn't match the private key")
-                else:
-                    checks.append(("Key:", f"{access.private} and its public key match"))
-            except Stop as stop:
-                problems.append(stop.message)
-            if sys.platform != "win32" and access.private.stat().st_mode & 0o077:
-                problems.append(f"{access.private} can be read by other users")
-            if key_vault and not problems:
-                try:
-                    copy = vault_copy(access, key_vault)
-                    if copy is None:
-                        problems.append(f"Key Vault {key_vault} has no secret {access.secret}")
-                    else:
-                        try:
-                            matches = same_key(access.private, copy)
-                        finally:
-                            copy.unlink(missing_ok=True)
-                        if matches:
-                            checks.append(("Vault:", f"{key_vault}/{access.secret} matches"))
-                        else:
-                            problems.append(f"the local key and Key Vault secret {access.secret} don't match")
-                except Stop as stop:
-                    problems.append(stop.message)
-        include = access.user_config.is_file() and any(
-            _posix(match.group(1).strip()) == _posix(access.include)
-            for match in re.finditer(
-                r"(?im)^\s*include\s+(.+?)\s*$", access.user_config.read_text(encoding="utf-8")
-            )
-        )
-        problem = (
-            effective_problem(access, access.user_config)
-            if include
-            else f"the SSH configuration has no Include {access.include}"
-        )
-        if problem:
-            problems.append(problem)
-        else:
-            checks.append(("SSH:", f"{access.alias} uses only its dedicated key"))
-        urls = _clone_urls(start, name)
-        if not urls:
-            checks.append(("Reach:", UNMAPPED))
-        fixed = 0
-        for url in urls:
-            try:
-                checks.append(("Reach:", reach(access, url)))
-            except Stop as stop:
-                problems.append(stop.message)
-                fixes.extend(stop.next)
-                fixed += bool(stop.next)
-        if len(problems) > fixed:
-            repair.append(name)
-        screen.blank()
-        screen.labelled("Template:", Text(name, style="bold"))
-        for label, text in checks:
-            screen.labelled(label, text)
-        for text in problems:
-            screen.labelled("Problem:", text, "bold red")
-        report.append(
-            {
-                "template": name,
-                "alias": access.alias,
-                "problems": problems,
-                "checks": [text for _, text in checks],
-            }
-        )
+        found.append(_check_template(start, key, name, reached[name], key_vault))
     screen.end()
-    bad = [item for item in report if item["problems"]]
-    if bad:
-        steps = (*dict.fromkeys(fixes), *_repairs(start, repair, key_vault))
-        screen.continuing(steps)
-        return Result(
-            "template-access check",
-            "failed",
-            f"Template access has problems for {len(bad)} templates.",
-            steps,
-            {"templates": report},
-        )
+    report = [checked.describe() for checked in found]
+    bad = [checked for checked in found if checked.problems]
+    counted = f"{len(found)} template{'s' if len(found) != 1 else ''}"
     screen.blank()
-    screen.note("Template access is in order.", "bold green")
-    steps = _status_next(start)
-    if steps:
-        screen.continuing(steps)
-    return Result(
-        "template-access check", "done", "Template access is in order.", steps, {"templates": report}
-    )
+    if bad:
+        for checked in bad:
+            _show_checked(screen, checked)
+        repair = [checked.access.template for checked in found if checked.repairs]
+        message = (
+            f"Template access has problems for {len(bad)} of {counted}."
+            f"{_repairs(start, repair, key_vault)}"
+        )
+        screen.ending(ERROR, message)
+        return Result("template-access check", ERROR, message, {"templates": report})
+    message = f"Template access is in order: {counted}."
+    screen.ending(NO_CHANGES, message)
+    return Result("template-access check", NO_CHANGES, message, {"templates": report})

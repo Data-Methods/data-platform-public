@@ -1,6 +1,6 @@
 [project]
 name = "dp-instance"
-version = "6.0.0"
+version = "8.0.0"
 description = "Runs a Platform Instance's upgrades and configuration changes through each component's own CLI."
 license = "MIT"
 requires-python = ">=3.12"
@@ -19,9 +19,10 @@ dp-instance = "dp_instance.cli:main"
 
 [dependency-groups]
 dev = [
+    "mypy==2.4.1",
     "pytest==9.0.3",
     "pytest-xdist==3.8.0",
-    "ruff==0.14.0",
+    "ruff==0.16.8",
 ]
 
 [build-system]
@@ -35,14 +36,11 @@ packages = ["src/dp_instance"]
 testpaths = ["tests"]
 markers = [
     "windows: exercises Windows behaviour (paths and files, processes, Git for Windows); the Windows CI job runs only these",
+    "release_gate: takes longer than the ceiling the pull-request job sets on a test (--ceiling); pull requests leave these out, and the dispatch before a release runs them",
 ]
 
-[tool.ruff]
-line-length = 110
-target-version = "py312"
-
-[tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP"]
-
-[tool.ruff.lint.per-file-ignores]
-"tests/*" = ["E501"]
+[tool.mypy]
+files = ["src"]
+python_version = "3.12"
+warn_unused_ignores = true
+disallow_untyped_defs = true

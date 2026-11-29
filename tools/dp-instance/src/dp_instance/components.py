@@ -1,53 +1,204 @@
 """Running a component's CLI as its own process, through the engine's common interface.
 
 Each component runs as `uv run --locked <command>` in its own checkout, so it keeps its own
-engine version. With `--json` it writes one JSON object per line to stdout, one line as each
-step starts and finishes and a result last, and everything meant for a person to stderr,
-which goes to the run's log. Values a person supplies go to its stdin as one JSON document
-and nowhere else. The engine retries its own reads, and a failed result names the kind of
-temporary failure it was, when the command changed nothing, which dp-instance reads instead of
-classifying the message; the command isn't run again. uv failing on a Windows file lock before
-the command starts, as uv's own error says with no word from the command, is tried again after
-each of `transient`'s waits: nothing ran, so a write is tried again too. Commands that run at
-once in one environment have it built first, once, so no two build into one new environment
-together. A command that fails because the Azure CLI's token cache lost the signed-in account
-is a sign-in to renew, never any other failure: one that only reads runs once more first, and
-one that writes never does. While the command holds the run lock, each call first reads the
-lock's renewer's last result and stops the command once the lock is lost.
+engine version. With `--json` it writes one JSON object per line to stdout, its result last;
+what it writes for a person goes to stderr and the run's log. Values a person supplies go only
+to its stdin, as one JSON document, so they never reach the log.
+
+The engine retries its own reads, and a failed result names the kind of temporary failure it
+was; dp-instance reads that kind rather than the message, and doesn't run the command again.
+When uv fails on a Windows file lock before the command starts, nothing ran, so even a write is
+tried again. When the Azure CLI's token cache loses the signed-in account, a read runs once more
+and a write waits for `az login` at once.
+
+At the first interrupt the component ends on its own, as Terraform finishes what it started; a
+second stops the component's whole process tree at once. On Linux and macOS each component starts
+in a session of its own, so an interrupt reaches it only through dp-instance, which passes it on.
+On Windows it stays in the console's process group and the console's Ctrl-C reaches it directly:
+`uv run` there ignores Ctrl-C, leaving it to its command, but ends at a Ctrl-Break, so nothing
+could be passed on through it. There each component's tree is held in a job object (`jobs`), which
+the second interrupt ends.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import queue
+import signal
 import subprocess
+import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import processes, transient
-from .outcome import EXIT_CODES, USAGE, Next, Stop, failed
+from . import jobs, processes, transient
+from .outcome import ERROR, EXIT_CODES, USAGE, Stop, failed, waiting
 
 WINDOWS_FILE_LOCK = "os error 1224"
-# What a retry's line says of it.
+# The reason a retry's line gives.
 FILE_IN_USE = "Windows reported a file in use before the command started (os error 1224)"
-# uv's own failure, as uv 0.13 writes it: its exit code, then its error's header and each cause.
+# How uv 0.13 reports its own failure: this exit code, then an error header and its causes.
 UV_FAILED = 2
 UV_ERROR = "error: "
 UV_CAUSE = "  cause: "
 UV_HINT = "hint: "
-# The Azure CLI's words when its token cache has lost the signed-in account, as several of its
-# processes refreshing the cache at once can leave it: a sign-in to renew, with `az login`.
+# The Azure CLI's message when its token cache has lost the signed-in account, which several of
+# its processes refreshing the cache at once can cause; and the command that renews the sign-in.
 AZURE_TOKEN_CACHE = "does not exist in msal token cache"
-# The commands that only read: one the token cache failed runs once more.
-READS = (("steps",), ("outputs", "aggregate"), ("repo", "adoption"), ("preflight",), ("plan",), ("verify",))
-# What each call checks first while the command holds the run lock.
+AZ_LOGIN = "az login"
+# Result reasons dp-instance acts on: wrong usage (`USAGE`), and a secret the component doesn't
+# declare. Code that writes no result, such as an older release's, signals wrong usage by exit
+# code.
+NOT_MINE = "not-mine"
+USAGE_CODE = 2
+# The status an older release's code (contract number 1) gives a command that needs a sign-in
+# renewed, naming the sign-in command in `sign_in`.
+OLDER_SIGN_IN = "sign-in"
+# Commands that only read, so one the token cache failed is safe to run once more.
+READS = (("steps",), ("outputs", "aggregate"), ("repo", "adoption"), ("preflight",), ("plan",))
+# Checked before each call while the command holds the run lock.
 _guard: Callable[[], None] | None = None
+# Running component processes, and whether an interrupt is stopping them, so none starts afterwards. The lock is re-entrant because an
+# interrupt's handler takes it on the main thread, which may hold it already.
+_live: set[subprocess.Popen[str]] = set()
+# On Windows, each running component process's job object, which holds its whole tree.
+_jobs: dict[subprocess.Popen[str], int] = {}
+_live_lock = threading.RLock()
+_stopping = False
+# What the screen says once an interrupt is passed on.
+STOPPING = "Stopping: the running steps finish what they started. Ctrl-C again to stop now."
+# How long a wait for a component lasts before it looks again, in seconds: on Windows a wait
+# with no timeout can't be interrupted.
+WAKE_SECONDS = 0.2
+
+
+def _interrupt(process: subprocess.Popen[str]) -> None:
+    """Pass an interrupt on to a component's process: SIGINT to `uv run`, which passes it on to
+    its command. Sent to the whole session, it would reach the command twice. On Windows the
+    console's Ctrl-C reaches the component itself.
+    """
+    if sys.platform != "win32":
+        with suppress(OSError):
+            process.send_signal(signal.SIGINT)
+
+
+def _descendants(pid: int) -> list[int]:
+    """Every process under ``pid``, as `ps` lists them; none when it can't.
+
+    A tool the component starts in a process group of its own, such as Terraform, is in it.
+    """
+    try:
+        listed = subprocess.run(
+            ["ps", "-A", "-o", "pid=", "-o", "ppid="],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    children: dict[int, list[int]] = {}
+    for line in listed.splitlines():
+        found = line.split()
+        if len(found) == 2 and all(part.isdigit() for part in found):
+            children.setdefault(int(found[1]), []).append(int(found[0]))
+    tree, under = [], [pid]
+    while under:
+        for child in children.get(under.pop(), []):
+            tree.append(child)
+            under.append(child)
+    return tree
+
+
+def _kill(process: subprocess.Popen[str]) -> None:
+    """Stop a component's whole process tree at once."""
+    if sys.platform == "win32":
+        job = _jobs.get(process)
+        if job is not None:
+            jobs.end(job)
+        else:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        return
+    # Each is read before any is stopped, since a process whose parent is stopped is no longer
+    # under it. One that has ended already is passed over.
+    under = _descendants(process.pid)
+    with suppress(OSError):
+        os.killpg(process.pid, signal.SIGKILL)
+    for pid in under:
+        with suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def _ended(processes: Iterable[subprocess.Popen[str]]) -> None:
+    """Wait for each process to end, in short turns, so a second interrupt is taken at once."""
+    for process in processes:
+        while True:
+            try:
+                process.wait(timeout=WAKE_SECONDS)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+
+
+def interrupted() -> None:
+    """Take an interrupt (Ctrl-C, or a SIGTERM): pass the first on to every component process,
+    say so once, and wait for each to end on its own, with no time limit, as Terraform finishes
+    what it started. A second, arriving while they end, stops each one's whole tree at once.
+
+    It runs in the interrupt's handler, which raises KeyboardInterrupt once it returns.
+    """
+    global _stopping
+    with _live_lock:
+        again, _stopping = _stopping, True
+        live = list(_live)
+    if again:
+        for process in live:
+            _kill(process)
+        _ended(live)
+        return
+    if not live:
+        return
+    for process in live:
+        _interrupt(process)
+    transient.say(STOPPING)
+    _ended(live)
+
+
+def no_interrupt() -> None:
+    """Clear an earlier interrupt, so the next command's processes start."""
+    global _stopping
+    with _live_lock:
+        _stopping = False
+
+
+def each[T, R](work: Callable[[T], R], items: Sequence[T], at_once: int | None = None) -> list[R]:
+    """``work`` on every item, ``at_once`` at a time or all at once, each result in the items'
+    order. It waits in short turns, so an interrupt is taken at once."""
+    with ThreadPoolExecutor(max_workers=at_once or max(len(items), 1)) as pool:
+        futures = [pool.submit(work, item) for item in items]
+        for _ in as_finished(futures):
+            pass
+        return [future.result() for future in futures]
+
+
+def as_finished[T](futures: Iterable[Future[T]]) -> Iterator[Future[T]]:
+    """Each of ``futures`` as it finishes, waiting in short turns, so an interrupt is taken at
+    once."""
+    pending = set(futures)
+    while pending:
+        done, pending = wait(pending, timeout=WAKE_SECONDS, return_when=FIRST_COMPLETED)
+        yield from done
 
 
 @contextmanager
@@ -61,7 +212,7 @@ def guarded(check: Callable[[], None]) -> Iterator[None]:
         _guard = None
 
 
-def read_command(arguments) -> tuple[str, ...] | None:
+def read_command(arguments: Sequence[str]) -> tuple[str, ...] | None:
     """The read-only command ``arguments`` run, if they run one."""
     return next((words for words in READS if tuple(arguments[: len(words)]) == words), None)
 
@@ -70,7 +221,7 @@ def signed_out(call: Call) -> bool:
     """Whether the command failed because the Azure CLI's token cache lost the signed-in
     account."""
     said = "\n".join((*call.stderr, str((call.result or {}).get("message") or ""))).lower()
-    return call.status == "failed" and AZURE_TOKEN_CACHE in said
+    return call.status in ("failed", ERROR) and AZURE_TOKEN_CACHE in said
 
 
 def uv_run(command: str, project: Path | None) -> list[str]:
@@ -97,30 +248,36 @@ def uv_error(stderr: list[str]) -> list[str] | None:
 
 
 def file_in_use_before_start(code: int, stderr: list[str]) -> bool:
-    """Whether uv failed on a Windows file lock before the command it runs started: uv's own exit
-    code, and its output ending with uv's error, one of whose lines names os error 1224. A
-    command that started and failed on a uv it ran itself ends otherwise, with its own words or
-    its own exit code."""
+    """Whether uv failed on a Windows file lock (os error 1224) before its command started.
+
+    A command that started and then failed in a uv it ran itself ends with its own words or exit
+    code, so it isn't mistaken for this.
+    """
     chain = uv_error(stderr)
-    return code == UV_FAILED and chain is not None and any(WINDOWS_FILE_LOCK in line for line in chain)
+    return (
+        code == UV_FAILED and chain is not None and any(WINDOWS_FILE_LOCK in line for line in chain)
+    )
 
 
 def uv_sync(project: Path) -> list[str]:
-    """The project's environment built from its lock as `uv run --locked` builds it, removing
-    nothing it holds besides."""
+    """The command that builds the project's environment from its lock as `uv run --locked` does.
+
+    It removes nothing else the environment holds.
+    """
     return [processes.executable("uv"), "sync", "--locked", "--inexact", "--project", str(project)]
 
 
 def built(clis: Sequence[Cli]) -> None:
-    """Build each environment that more than one of ``clis`` runs in, once, before they run at
-    once, so no two of them build into one new environment together; each environment builds
-    in parallel with the others. One that can't be built stops, saying why."""
+    """Build once each environment that more than one of ``clis`` runs in, before they run.
+
+    This keeps two processes from building one new environment at the same time. Separate
+    environments build in parallel.
+    """
     counted = Counter(cli.environment for cli in clis)
     shared = {cli.environment: cli for cli in clis if counted[cli.environment] > 1}
     if not shared:
         return
-    with ThreadPoolExecutor(max_workers=len(shared)) as pool:
-        calls = list(pool.map(Cli.sync, shared.values()))
+    calls = each(Cli.sync, list(shared.values()))
     for environment, call in zip(shared, calls, strict=True):
         if call.status != "done":
             raise failed(f"The environment in {environment} couldn't be built: {call.message}")
@@ -143,10 +300,33 @@ class Log:
         self.write(f"== {datetime.now().isoformat(timespec='seconds')} {cwd}$ {' '.join(argv)}")
 
 
+class _Document:
+    """A JSON document a process prints over many lines, held until it closes."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def add(self, line: str) -> str | None:
+        """Hold a line; the whole document in one line once this line closes it."""
+        self.lines.append(line)
+        if line.rstrip("\r\n") not in ("}", "]"):
+            return None
+        try:
+            return json.dumps(json.loads("".join(self.lines)))
+        except ValueError:
+            return None
+
+
 @dataclass
 class Call:
-    """One component process: its result, the events it wrote and its human lines. One whose
-    failed result named a temporary failure, after the engine's own retries, holds its kind."""
+    """One component process: its result, the events it wrote and its human lines.
+
+    Its status is its result's own, whatever its exit code; a sign-in to renew is an `error`
+    whose `waiting` names the command. A command that wrote no result, such as `steps --json`,
+    is `done` at exit code 0, `usage` at the exit code an older release's code gives a command it
+    lacks, and otherwise `failed`. `temporary` is the kind of temporary failure a failed result
+    names, after the engine's own retries.
+    """
 
     status: str
     code: int
@@ -156,6 +336,7 @@ class Call:
     stdout: str = ""
     seconds: float = 0.0
     temporary: str | None = None
+    waiting: dict = field(default_factory=dict)
 
     def finished(self, step: str | None = None) -> list[dict]:
         return [
@@ -171,8 +352,10 @@ class Call:
 
     @property
     def message(self) -> str:
-        """What it said, and, when it looked temporary and doesn't say so, that it did. Where uv
-        itself failed, its error's header and last cause, never its hints."""
+        """What it said, adding that it looked temporary when it did and doesn't say so.
+
+        Where uv itself failed, this is uv's error header and last cause, without its hints.
+        """
         chain = uv_error(self.stderr)
         if self.result and self.result.get("message"):
             text = str(self.result["message"])
@@ -188,25 +371,15 @@ class Call:
         end = "" if text.endswith(".") else "."
         return f"{text}{end} It looked temporary ({self.temporary}); nothing changed."
 
+    @property
+    def reason(self) -> str | None:
+        """Why its result says it ended in error, where dp-instance acts on it."""
+        return (self.result or {}).get("reason")
 
-class StepReports:
-    """What each step of a process that runs several, such as a phase's `verify`, reports as it
-    happens, by phase and step: its own time, from its started event's arrival to its finished
-    event's, as the component writes each at once, and each pull request's last state."""
 
-    def __init__(self):
-        self._started: dict[tuple[str, str], float] = {}
-        self.seconds: dict[tuple[str, str], float] = {}
-        self.pull_requests: dict[tuple[str, str], dict[str, str | None]] = {}
-
-    def __call__(self, event: dict) -> None:
-        key = (event.get("phase"), event.get("step"))
-        if event.get("event") == "pull_request" and event.get("url"):
-            self.pull_requests.setdefault(key, {})[event["url"]] = event.get("state")
-        elif event.get("event") == "step" and event.get("state") == "started":
-            self._started[key] = time.monotonic()
-        elif event.get("event") == "step" and event.get("state") == "finished" and key in self._started:
-            self.seconds[key] = time.monotonic() - self._started[key]
+def usage(call: Call) -> bool:
+    """Whether a command ended in wrong usage, as one a component doesn't have does."""
+    return call.status == USAGE or (call.status == ERROR and call.reason == USAGE)
 
 
 @dataclass(frozen=True)
@@ -227,9 +400,19 @@ class Cli:
         repository = ["--repo", str(self.checkout)] if self.project is not None else []
         return [*uv_run(self.command, self.project), *repository, *arguments]
 
-    def _once(self, argv, stdin, on_event, on_line) -> tuple[Call, bool]:
+    def _once(
+        self,
+        argv: list[str],
+        stdin: dict | None,
+        on_event: Callable[[dict], None] | None,
+        on_line: Callable[[str], None] | None,
+    ) -> tuple[Call, bool]:
         if _guard is not None:
             _guard()
+        with _live_lock:
+            if _stopping:
+                # An interrupt is stopping the command: nothing more starts.
+                raise KeyboardInterrupt
         self.log.command(self.checkout, argv)
         started = time.monotonic()
         try:
@@ -243,40 +426,88 @@ class Cli:
                 encoding="utf-8",
                 errors="replace",
                 env=processes.environment(),
+                # Only on Linux and macOS; Windows ignores it.
+                start_new_session=True,
             )
         except OSError as error:
             raise failed(f"{self.command} could not start: {error.strerror or error}.") from None
-        human: list[str] = []
+        with _live_lock:
+            if sys.platform == "win32":
+                # Before `uv run` starts its command, which joins the job with it.
+                job = jobs.contain(process.pid)
+                if job is not None:
+                    _jobs[process] = job
+            _live.add(process)
+            if _stopping:
+                # The interrupt came as it started, after its handler passed it on to the rest.
+                _interrupt(process)
+        try:
+            return self._read(process, started, stdin, on_event, on_line)
+        finally:
+            with _live_lock:
+                _live.discard(process)
+                if sys.platform == "win32":
+                    job = _jobs.pop(process, None)
+                    if job is not None:
+                        jobs.close(job)
 
-        def read_stderr():
-            for line in process.stderr:
+    def _read(
+        self,
+        process: subprocess.Popen[str],
+        started: float,
+        stdin: dict | None,
+        on_event: Callable[[dict], None] | None,
+        on_line: Callable[[str], None] | None,
+    ) -> tuple[Call, bool]:
+        """What a started process writes, until it ends.
+
+        Its output is read on threads of their own while this thread waits in short turns, so an
+        interrupt is taken at once and the output is still read while the process ends.
+        """
+        human: list[str] = []
+        # `_once` opens stdout and stderr as pipes, and stdin too when there is ``stdin``.
+        stdout, stderr = process.stdout, process.stderr
+        assert stdout is not None and stderr is not None
+        written: queue.Queue[str | None] = queue.Queue()
+
+        def read_stderr() -> None:
+            for line in stderr:
                 text = line.rstrip("\n")
                 human.append(text)
                 self.log.write(f"   {text}")
                 if on_line is not None and text.strip():
                     on_line(text.strip())
 
+        def read_stdout() -> None:
+            for line in stdout:
+                written.put(line)
+            written.put(None)
+
         reader = threading.Thread(target=read_stderr, daemon=True)
         reader.start()
+        threading.Thread(target=read_stdout, daemon=True).start()
         if stdin is not None:
+            assert process.stdin is not None
             try:
                 process.stdin.write(json.dumps(stdin))
                 process.stdin.close()
             except OSError:
                 pass
-        events, result, emitted, raw = [], None, False, []
-        for line in process.stdout:
-            raw.append(line)
-            text = line.strip()
-            if not text:
-                continue
+        events: list[dict] = []
+        result: dict | None = None
+        emitted = False
+        raw: list[str] = []
+
+        def take(text: str) -> None:
+            """Log a line the process printed, and read it as an event when it is one."""
+            nonlocal result, emitted
             self.log.write(f" > {text}")
             try:
                 event = json.loads(text)
             except ValueError:
-                continue
+                return
             if not isinstance(event, dict):
-                continue
+                return
             emitted = True
             if event.get("event") == "result":
                 result = event
@@ -284,34 +515,74 @@ class Cli:
                 events.append(event)
                 if on_event is not None:
                     on_event(event)
-        code = process.wait()
-        reader.join()
+
+        # A document printed over many lines, such as `steps --json`'s, is held until it closes
+        # and logged as one line; lines held that never close into one are read as they came.
+        document: _Document | None = None
+        while True:
+            try:
+                line = written.get(timeout=WAKE_SECONDS)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            raw.append(line)
+            text = line.strip()
+            if not text:
+                continue
+            if document is None and not emitted and text in ("{", "["):
+                document = _Document()
+            if document is None:
+                take(text)
+                continue
+            closed = document.add(line)
+            if closed is not None:
+                self.log.write(f" > {closed}")
+                document = None
+        for held in document.lines if document is not None else []:
+            if held.strip():
+                take(held.strip())
+        _ended([process])
+        code = process.returncode
+        while reader.is_alive():
+            reader.join(WAKE_SECONDS)
         if result is not None and result.get("status") in EXIT_CODES:
             status = result["status"]
         else:
-            status = "usage" if code == USAGE else ("done" if code == 0 else "failed")
+            status = USAGE if code == USAGE_CODE else ("done" if code == 0 else "failed")
         call = Call(status, code, result, events, human, "".join(raw), time.monotonic() - started)
+        call.waiting = (result or {}).get("waiting") or {}
+        if result is not None and result.get("status") == OLDER_SIGN_IN:
+            # How an older release's code asks for a sign-in to renew.
+            call.status = ERROR
+            call.waiting = {"command": (result.get("sign_in") or {}).get("command")}
         return call, not emitted and file_in_use_before_start(code, human)
 
-    def label(self, arguments) -> str:
-        """The command, as a retry's line names it: its CLI, its words and its phase."""
-        label = " ".join((self.command, *(read_command(arguments) or arguments[:1])))
-        if "--phase" in arguments:
-            label += f" --phase {arguments[arguments.index('--phase') + 1]}"
-        return label
+    def label(self, arguments: Sequence[str]) -> str:
+        """The command, as a retry's line names it: its CLI and its words."""
+        return " ".join((self.command, *(read_command(arguments) or arguments[:1])))
 
     def _report(self, line: str) -> None:
+        """Log a retry's line beside the command it retries, and show it."""
         self.log.write(f"   {line}")
-        transient.say(line)
+        transient.show(line)
 
-    def _started(self, label: str, argv, stdin=None, on_event=None, on_line=None) -> Call:
+    def _started(
+        self,
+        label: str,
+        argv: list[str],
+        stdin: dict | None = None,
+        on_event: Callable[[dict], None] | None = None,
+        on_line: Callable[[str], None] | None = None,
+    ) -> Call:
         """One process, tried again after each of `transient`'s waits while uv fails on a
-        Windows file lock before the command starts, each retry logged; the last failure
-        stands."""
+        Windows file lock before the command starts; the last failure stands."""
         retried = 0
         while True:
             call, locked = self._once(argv, stdin, on_event, on_line)
-            if not locked or not transient.retries(FILE_IN_USE, retried, label=label, report=self._report):
+            if not locked or not transient.retries(
+                FILE_IN_USE, retried, label=label, report=self._report
+            ):
                 return call
             retried += 1
 
@@ -326,13 +597,13 @@ class Cli:
         on_event: Callable[[dict], None] | None = None,
         on_line: Callable[[str], None] | None = None,
     ) -> Call:
-        """Run one command. uv failing on a Windows file lock (os error 1224, usually an
-        antivirus scan holding a file in uv's cache) before the command starts is tried again
-        after each of `transient`'s waits; the last failure stands. A command that only reads
-        and that the Azure CLI's token cache failed runs once more, as several of its processes
-        refreshing the cache at once can leave it for a moment; failing that way again, it waits
-        for a sign-in. One that writes waits for it at once. A failed command whose result names
-        a temporary failure, its retries spent and nothing changed, holds its kind."""
+        """Run one command.
+
+        uv failing on a Windows file lock before the command starts, usually an antivirus scan
+        of uv's cache, is retried. A read that the Azure CLI's token cache failed runs once more,
+        since several of its processes refreshing the cache at once can break it for a moment;
+        if it fails again it waits for `az login`. A write waits for `az login` at once.
+        """
         call = self._started(self.label(arguments), self.argv(*arguments), stdin, on_event, on_line)
         reads = read_command(arguments) is not None
         if signed_out(call) and reads:
@@ -340,35 +611,40 @@ class Cli:
                 f"{self.label(arguments)}: the Azure CLI's token cache lost the signed-in account; "
                 "running it once more."
             )
-            call = self._started(self.label(arguments), self.argv(*arguments), stdin, on_event, on_line)
+            call = self._started(
+                self.label(arguments), self.argv(*arguments), stdin, on_event, on_line
+            )
         if signed_out(call):
-            call.status = "sign-in"
-        if call.status == "failed":
+            # An error stays an error and any other status waits; either way `waiting` names the
+            # sign-in command.
+            call.status = ERROR if call.status == ERROR else "waiting"
+            call.waiting = {"command": AZ_LOGIN}
+        if call.status in ("failed", ERROR):
             call.temporary = (call.result or {}).get("temporary") or None
         return call
 
     def document(self, *arguments: str) -> dict:
-        """A command that prints one JSON document, such as `steps --json`; one that waits for a
-        sign-in stops for it, naming the command that renews it."""
-        call = self.run(*arguments)
+        """The one JSON document a command prints, such as `steps --json`.
+
+        A command that waits stops, naming the command a person runs first.
+        """
+        return self.parsed(self.run(*arguments), *arguments)
+
+    def parsed(self, call: Call, *arguments: str) -> dict:
+        """The one JSON document a call of ``arguments`` printed; one that failed or waits stops."""
         if call.status != "done":
             message = f"{self.command} {' '.join(arguments)} failed: {call.message}"
-            if call.status == "sign-in":
-                command = ((call.result or {}).get("sign_in") or {}).get("command") or "az login"
-                raise Stop(
-                    "sign-in",
-                    message,
-                    reason="sign-in",
-                    sign_in={"command": command},
-                    next=(Next(command, "renews the sign-in, which only you can do"),),
-                )
+            if call.status == "waiting" or call.waiting.get("command"):
+                raise waiting(message, command=call.waiting.get("command"))
             if call.temporary is not None:
                 raise Stop("failed", message, reason="transient")
             raise failed(message)
         try:
             found = json.loads(call.stdout)
         except ValueError:
-            raise failed(f"{self.command} {' '.join(arguments)} printed no JSON document.") from None
+            raise failed(
+                f"{self.command} {' '.join(arguments)} printed no JSON document."
+            ) from None
         if not isinstance(found, dict):
             raise failed(f"{self.command} {' '.join(arguments)} printed no JSON object.")
         return found

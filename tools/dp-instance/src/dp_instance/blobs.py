@@ -1,12 +1,11 @@
 """Azure Blob Storage's REST API, the only web requests dp-instance makes itself.
 
-Each call is one HTTPS request to one container, signed in with a Microsoft Entra token for Azure
-Storage that the Azure CLI issues for the instance's tenant. The token is shared by every thread
-and read again only shortly before it expires, about hourly, so a renewal or an upload starts no
-process; its own claims name the account that signs the requests. TLS trusts the system's
-certificate store, as `UV_NATIVE_TLS` does for uv, and the environment's proxy settings apply,
-as they do for the Azure CLI. A redirect is never followed, so the token goes only to the
-account.
+Each request is signed with a Microsoft Entra token for Azure Storage that the Azure CLI issues
+for the instance's tenant. One token serves every thread and is read again only shortly before
+it expires, about hourly, so renewing the run lock or uploading starts no process in between.
+TLS trusts the system's certificate store, as `UV_NATIVE_TLS` does for uv, and the environment's
+proxy settings apply, as they do for the Azure CLI. A redirect is never followed, so the token
+goes only to the storage account.
 """
 
 from __future__ import annotations
@@ -17,32 +16,31 @@ import http.client
 import json
 import ssl
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
 from datetime import datetime
+from email.message import Message
 from email.utils import formatdate
+from typing import IO
 
 import truststore
 
-from . import processes
-from .outcome import Next, Stop, failed
+from . import clock, processes
+from .outcome import failed, waiting
 
 API_VERSION = "2023-11-03"
 RESOURCE = "https://storage.azure.com/"
-# A token is read again once it has less than this left, in seconds: under the five minutes in
-# which the Azure CLI's token cache issues a new one instead of the one it holds.
+# Seconds left on a token when it is read again. Under five minutes, the Azure CLI issues a new
+# token instead of returning the one it has cached.
 REFRESH_BEFORE = 240
-# How long a token about to expire is used before the Azure CLI is asked again.
+# Seconds before the Azure CLI is asked again when the token it gave is still about to expire.
 REFRESH_AGAIN = 60
 # How long the Azure CLI has to issue a token, in seconds.
 TOKEN_SECONDS = 30
-# The most an append block holds.
-APPEND_BYTES = 4 * 1024 * 1024
-# The claims that name the account a token signs in, in order of preference: a person's, then an
+# The token claims that name its account, in order of preference: a person's, then an
 # application's.
 NAMES = ("upn", "unique_name", "preferred_username", "appid")
 # The Azure CLI's words when it has no usable sign-in for the tenant.
@@ -50,8 +48,7 @@ SIGNED_OUT = ("az login", "aadsts")
 
 
 class BlobError(Exception):
-    """A request Blob Storage refused, with its HTTP status and error code, or one that never got
-    an answer, with neither."""
+    """A request Blob Storage refused, or one that got no answer, which has no status or code."""
 
     def __init__(self, status: int | None, code: str | None, message: str):
         super().__init__(message)
@@ -93,16 +90,12 @@ def issue(tenant: str) -> tuple[str, float]:
         timeout=TOKEN_SECONDS,
     )
     if not found.ok:
-        message = f"The Azure CLI couldn't issue a token for Azure Storage: {found.first_error_line()}"
+        message = (
+            f"The Azure CLI couldn't issue a token for Azure Storage: {found.first_error_line()}"
+        )
         if any(word in (found.stderr + found.stdout).lower() for word in SIGNED_OUT):
             command = f"az login --tenant {tenant}"
-            raise Stop(
-                "sign-in",
-                message,
-                reason="sign-in",
-                sign_in={"command": command},
-                next=(Next(command, "renews the sign-in, which only you can do"),),
-            )
+            raise waiting(message, command=command)
         raise failed(message)
     try:
         data = json.loads(found.stdout)
@@ -126,7 +119,9 @@ def identity(token: str) -> dict[str, str]:
         claims = None
     if not isinstance(claims, dict):
         raise failed("The Azure CLI's token for Azure Storage names no account.")
-    name = next((claims[key] for key in NAMES if isinstance(claims.get(key), str) and claims[key]), None)
+    name = next(
+        (claims[key] for key in NAMES if isinstance(claims.get(key), str) and claims[key]), None
+    )
     oid = claims.get("oid") if isinstance(claims.get("oid"), str) else None
     if name is None and oid is None:
         raise failed("The Azure CLI's token for Azure Storage names no account.")
@@ -145,10 +140,10 @@ class Token:
 
     def value(self) -> str:
         with self._lock:
-            now = time.time()
+            now = clock.now()
             if self._value is None or (self._expires - now < REFRESH_BEFORE and now >= self._again):
                 self._value, self._expires = issue(self.tenant)
-                self._again = time.time() + REFRESH_AGAIN
+                self._again = clock.now() + REFRESH_AGAIN
             return self._value
 
     def identity(self) -> dict[str, str]:
@@ -157,9 +152,17 @@ class Token:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect is answered as it came: following it would send the token where it points."""
+    """A handler that never follows a redirect, which would send the token where it points."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: Message,
+        newurl: str,
+    ) -> urllib.request.Request | None:
         return None
 
 
@@ -170,7 +173,9 @@ def _open() -> urllib.request.OpenerDirector:
     global _opener
     if _opener is None:
         context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        _opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _NoRedirect())
+        _opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=context), _NoRedirect()
+        )
     return _opener
 
 
@@ -181,10 +186,14 @@ def send(method: str, url: str, headers: dict[str, str], body: bytes, timeout: f
     )
     try:
         with _open().open(request, timeout=timeout) as answer:
-            return Response(answer.status, {k.lower(): v for k, v in answer.headers.items()}, answer.read())
+            return Response(
+                answer.status, {k.lower(): v for k, v in answer.headers.items()}, answer.read()
+            )
     except urllib.error.HTTPError as error:
         try:
-            return Response(error.code, {k.lower(): v for k, v in error.headers.items()}, error.read())
+            return Response(
+                error.code, {k.lower(): v for k, v in error.headers.items()}, error.read()
+            )
         finally:
             error.close()
     except urllib.error.URLError as error:
@@ -192,7 +201,9 @@ def send(method: str, url: str, headers: dict[str, str], body: bytes, timeout: f
             None, None, f"{urllib.parse.urlsplit(url).netloc} didn't answer: {error.reason}"
         ) from None
     except (OSError, http.client.HTTPException) as error:
-        raise BlobError(None, None, f"{urllib.parse.urlsplit(url).netloc} didn't answer: {error}") from None
+        raise BlobError(
+            None, None, f"{urllib.parse.urlsplit(url).netloc} didn't answer: {error}"
+        ) from None
 
 
 def _error(response: Response) -> BlobError:
@@ -278,22 +289,12 @@ class Container:
             if marker:
                 query["marker"] = marker
             listing = ElementTree.fromstring(self.request("GET", query=query).body)
-            found += [item.findtext("Name") for item in listing.iter("Blob")]
+            found += [item.findtext("Name", "") for item in listing.iter("Blob")]
             marker = listing.findtext("NextMarker") or ""
             if not marker:
                 return found
 
     # Blobs -----------------------------------------------------------------------------
-
-    def size(self, blob: str) -> int | None:
-        """How many bytes the blob holds, reading only its properties; None when there's none."""
-        try:
-            found = self.request("HEAD", blob)
-        except BlobError as error:
-            if error.status == 404:
-                return None
-            raise
-        return int(found.header("content-length") or 0)
 
     def get(self, blob: str) -> Response | None:
         """The blob, with its ETag and lease state in its headers; None when there's none."""
@@ -324,44 +325,18 @@ class Container:
             headers["If-None-Match"] = "*"
         if lease is not None:
             headers["x-ms-lease-id"] = lease
-        return self.request("PUT", blob, headers=headers, body=body, timeout=timeout).header("etag") or ""
+        return (
+            self.request("PUT", blob, headers=headers, body=body, timeout=timeout).header("etag")
+            or ""
+        )
 
     def delete(self, blob: str) -> None:
-        """Delete the blob; one that's gone already is left so."""
+        """Delete the blob; one that's already gone is no error."""
         try:
             self.request("DELETE", blob)
         except BlobError as error:
             if error.code != "BlobNotFound":
                 raise
-
-    def append(self, blob: str, data: bytes, at: int, content_type: str) -> None:
-        """Append ``data``, at most ``APPEND_BYTES``, to the append blob, which holds ``at``
-        bytes: a new one when ``at`` is 0. Appending creates no blob version; creating one does. A
-        blob that no longer holds ``at`` bytes is refused."""
-        if at == 0:
-            try:
-                self.request(
-                    "PUT",
-                    blob,
-                    headers={
-                        "x-ms-blob-type": "AppendBlob",
-                        "Content-Type": content_type,
-                        "If-None-Match": "*",
-                    },
-                )
-            except BlobError as error:
-                # An earlier attempt created it and appended nothing; one that holds anything is
-                # refused by the append's position below.
-                if error.code != "BlobAlreadyExists":
-                    raise
-        self.request(
-            "PUT",
-            blob,
-            query={"comp": "appendblock"},
-            headers={"x-ms-blob-condition-appendpos": str(at)},
-            body=data,
-            timeout=120,
-        )
 
     def lease(
         self,
@@ -373,9 +348,11 @@ class Container:
         seconds: int | None = None,
         etag: str | None = None,
     ) -> Response:
-        """One lease call on the blob: `acquire` a new lease, ``proposed``, for ``seconds``;
-        `renew` or `release` ``lease``; or `break` whatever lease it has at once, only while the
-        blob is still at ``etag``."""
+        """One lease call on the blob: `acquire`, `renew`, `release` or `break`.
+
+        A break takes effect at once. ``etag`` makes the call apply only while the blob is
+        unchanged.
+        """
         headers = {"x-ms-lease-action": action}
         if lease is not None:
             headers["x-ms-lease-id"] = lease

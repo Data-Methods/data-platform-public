@@ -1,35 +1,37 @@
-"""Bounded retries of a read that failed the way a network or a busy service fails for a
-moment: a dropped or refused connection, DNS, a TLS handshake, throttling or a server error.
+"""Bounded retries of a read that fails for a moment, as a network or a busy service can.
 
-Git's own words for these failures, for dp-instance's own Git network calls, which it retries;
-a component's failed result names its own kind. A write never retries: a resumed run plans it
-again. A sign-in to renew never retries either.
+The temporary failures are a dropped or refused connection, DNS, a TLS handshake, throttling and
+server errors. The markers include Git's own words, for dp-instance's own Git network calls; a
+component's failed result names its own kind. A write never retries, because running the command
+again plans it again. A sign-in to renew never retries either.
 """
 
 from __future__ import annotations
 
 import re
 import sys
-import time
 from collections.abc import Callable
 
-# The waits before each retry: three retries over about two minutes.
-DELAYS = (10, 30, 60)
-_sleep = time.sleep
+from . import clock
 
-# HTTP's 429 and 5xx, as the engine's tools say them and as Git over HTTPS does: "The requested
-# URL returned error: 502".
+# Seconds to wait before each retry: three retries over about two minutes.
+DELAYS = (10, 30, 60)
+
+# HTTP 429 and 5xx, as the engine's tools and Git over HTTPS report them, such as Git's "The
+# requested URL returned error: 502".
 _STATUS = re.compile(r"(?:status ?code|status|http|returned error)[ =:]*(?:429|5\d\d)\b")
-# Microsoft Entra's challenge to sign in again: a person's to answer, however it reads.
+# Microsoft Entra asking to sign in again, which only a person can answer, however it reads.
 _SIGN_IN = ("aadsts", "interactionrequired")
 _DNS = "DNS resolution failed"
-# The name a failed lookup names, as OpenSSH, curl (Git over HTTPS) and Go say it. A name with
-# no dot, such as an SSH host alias that Git's ssh didn't read from its configuration, never
-# resolves however often it's asked.
-_LOOKUP = re.compile(r"(?:could not resolve hostname |could not resolve host: |lookup )([^\s:'\"]+)")
+# The host name in a failed lookup, as OpenSSH, curl (Git over HTTPS) and Go print it. A name
+# with no dot, such as an SSH host alias Git's ssh didn't find in its configuration, never
+# resolves, so it isn't retried.
+_LOOKUP = re.compile(
+    r"(?:could not resolve hostname |could not resolve host: |lookup )([^\s:'\"]+)"
+)
 
-# The first kind whose marker the failure's lowercase text holds wins. Each kind holds the
-# engine's markers, then Git's own: curl's, for Git over HTTPS, and OpenSSH's.
+# The first kind with a marker in the failure's lowercase text wins. Each kind lists the
+# engine's markers, then Git's: curl's, for Git over HTTPS, and OpenSSH's.
 _KINDS = (
     (
         _DNS,
@@ -120,26 +122,45 @@ def classify(text: str) -> str | None:
     return None
 
 
-def say(line: str) -> None:
-    """A retry's line for a person, on stderr: beside `--json`'s events, and above a step's
-    live block at a terminal."""
+# Where each retry's line is also saved, beside the lines the command's screen prints.
+_save: Callable[[str], None] | None = None
+
+
+def save_to(save: Callable[[str], None] | None) -> None:
+    """Also save each retry's line with ``save``; a command sets None as it ends."""
+    global _save
+    _save = save
+
+
+def show(line: str) -> None:
+    """Show a retry's line on stderr, apart from `--json`'s events and, at a terminal, above a
+    step's live block."""
     sys.stderr.write(line + "\n")
     sys.stderr.flush()
 
 
-def retries(found: str | None, retried: int, *, label: str, report: Callable[[str], None] = say) -> bool:
-    """After a failure and ``retried`` retries, whether to try again: a temporary failure, with
-    retries left. Reports it in one line, with ``report``, and waits before returning True."""
+def say(line: str) -> None:
+    """Show a retry's line, and save it with the lines the command's screen prints."""
+    show(line)
+    if _save is not None:
+        _save(line)
+
+
+def retries(
+    found: str | None, retried: int, *, label: str, report: Callable[[str], None] = say
+) -> bool:
+    """Whether to try again after a failure: it was temporary and retries are left. Before
+    returning True it reports the retry in one line and waits."""
     if found is None or retried >= len(DELAYS):
         return False
     delay = DELAYS[retried]
     report(f"{label}: {found}; retrying in {delay}s ({retried + 1} of {len(DELAYS)}).")
-    _sleep(delay)
+    clock.sleep(delay)
     return True
 
 
 def exhausted(message: str, found: str | None, retried: int) -> str:
-    """A failure's message, saying when it looked temporary that it was retried and that
+    """A failure's message, adding, when the failure looked temporary, that it was retried and
     nothing changed."""
     if found is None:
         return message

@@ -1,29 +1,31 @@
-"""`dp-instance setup`: map the instance's repositories.
+"""`dp-instance setup [--repository URL]`: clone what's missing, and map the instance's
+Component Repositories.
 
-It scans the current folder and any paths already in the repository map, recognising each
-Component Repository by its template source record. Like every command that finds an
-instance, it first refuses one on a release before this dp-instance's floor, as the checkouts it
-found record it. It reads `config/infrastructure/components.json` in the Client Infrastructure
-Repository, which names every repository the instance has, each component's own and the Managed
-Repositories it lists. It checks each repository alike; shows what
-it found, what's missing, duplicated or on another remote; and on approval writes the map,
-`.dp-instance/repositories.json`. It refuses while a repository the instance has is missing or
-on another remote, naming the `git clone` for each, and in a folder with no Component
-Repository it names the one to clone first: the Client Infrastructure Repository. It never
-moves, clones or deletes a repository, and refuses a folder a sync client manages.
+The Membership List in the Client Infrastructure Repository names the instance's components and
+the repository each is in (see `membership`), so setup starts from that repository: in a folder
+without it, `--repository` names the address to clone. Setup recognises a Component Repository
+by its template source record, in the current folder or at a path the map already holds, and
+clones each listed one that isn't checked out here into a folder of its name. Clones keep
+Windows' long paths on, since a template's deepest file comes near 260 characters from the
+checkout itself. A Managed Repository is the data engineers' to check out, so setup leaves it
+alone.
+
+Setup writes the map, `.dp-instance/repositories.json`, only on approval: a yes at a terminal,
+or `--auto-approve`. It never moves or deletes a repository.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-from dataclasses import dataclass, field, replace
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.text import Text
 
-from . import gitops, synced, targets
+from . import gitops, synced
 from .instance import (
+    COMPONENTS,
     INFRASTRUCTURE,
     MAP_FILE,
     Instance,
@@ -32,18 +34,12 @@ from .instance import (
     map_path,
     stored_path,
 )
-from .outcome import Next, Result, Stop, failed
-from .screen import Screen
-from .session import releases_of
+from .membership import Membership
+from .outcome import NO_CHANGES, Result, Stop, failed
+from .screen import Screen, grouped
 
-START = (
-    Next(
-        "git clone <Client Infrastructure Repository URL>",
-        "clones the instance's Client Infrastructure Repository into this folder; whoever asked for "
-        "the work has its URL",
-    ),
-    Next("dp-instance setup", "maps it, and prints a git clone command for each other repository"),
-)
+# What GitHub answers for a repository it doesn't hold, or one this sign-in can't read.
+NOT_FOUND = re.compile(r"Repository not found|repository '[^']*' not found", re.IGNORECASE)
 
 
 @dataclass
@@ -56,8 +52,9 @@ class Found:
 
 @dataclass
 class Compared:
-    """The checkouts against the repositories the instance lists."""
+    """How the checkouts compare with the repositories the instance lists."""
 
+    # Listed but not checked out, since setup couldn't clone them.
     missing: list[str] = field(default_factory=list)
     wrong: list[str] = field(default_factory=list)
     unlisted: list[str] = field(default_factory=list)
@@ -72,7 +69,11 @@ def _json(path: Path) -> dict | None:
 
 
 def _candidates(root: Path, existing: Instance | None) -> list[Path]:
-    paths = [child for child in sorted(root.iterdir()) if child.is_dir() and not child.name.startswith(".")]
+    paths = [
+        child
+        for child in sorted(root.iterdir())
+        if child.is_dir() and not child.name.startswith(".")
+    ]
     if existing is not None:
         paths += [item.path for item in existing.repositories]
     unique: dict[Path, Path] = {}
@@ -92,56 +93,81 @@ def scan(root: Path, existing: Instance | None) -> Found:
         for setup in sorted(path.glob("config/*/component_setup.json")):
             key = (_json(setup) or {}).get("platform_instance_key")
             if isinstance(key, str):
-                found.keys.setdefault(key, []).append(f"{path.name}/{setup.relative_to(path).as_posix()}")
+                found.keys.setdefault(key, []).append(
+                    f"{path.name}/{setup.relative_to(path).as_posix()}"
+                )
     return found
-
-
-COMPONENTS = "config/infrastructure/components.json"
 
 
 @dataclass
 class Named:
-    """The repositories the instance has, as its list names them."""
+    """The Component Repositories the instance has, as its list names them."""
 
     components: list[str]
-    # Each Managed Repository's URL and the component that lists it.
-    managed: dict[str, str]
-    said: str
+    # The components the list names.
+    keys: list[str]
 
 
 def _listed(found: Found) -> tuple[Named | None, str | None]:
-    """The repositories `components.json` in the Client Infrastructure Repository names, or
-    None and why it can't be read."""
+    """The repositories the Membership List names, or None and why it can't be read."""
     paths = found.components.get(INFRASTRUCTURE) or []
     if len(paths) != 1:
         return None, "no single Client Infrastructure Repository to read it in"
     if not (paths[0] / COMPONENTS).is_file():
         return None, f"the Client Infrastructure Repository holds no {COMPONENTS}"
-    document = _json(paths[0] / COMPONENTS)
-    members = document.get("components") if isinstance(document, dict) else None
-    if not isinstance(members, dict):
-        raise failed(f"{paths[0] / COMPONENTS} can't be read; nothing was written.")
-    return Named(
-        sorted({member["repository"] for member in members.values()}),
-        dict(
-            sorted(
-                {
-                    item["url"]: key
-                    for key, member in members.items()
-                    for item in member.get("managed_repositories", ())
-                }.items()
-            )
-        ),
-        f"{len(members)} components listed in {COMPONENTS}",
-    ), None
+    listed = Membership.read(paths[0])
+    listed.separate()
+    return Named(listed.repositories, sorted(listed.members)), None
+
+
+def clone(screen: Screen, root: Path, url: str) -> Path | None:
+    """Clone a repository into a folder of its name; None when GitHub doesn't hold it, or this
+    sign-in can't read it."""
+    destination = root / gitops.repository_name(url)
+    if destination.exists():
+        raise failed(
+            f"{destination} is there already and isn't a checkout of {url}: move it, then run setup again; "
+            "nothing was written."
+        )
+    with screen.busy(f"Cloning {url}"):
+        found = gitops.remote_git(
+            "clone",
+            "--quiet",
+            "--config",
+            "core.longpaths=true",
+            url,
+            str(destination),
+            answer=lambda completed: NOT_FOUND.search(completed.stderr) is not None,
+        )
+    return destination if found.ok else None
+
+
+def _clone_missing(screen: Screen, root: Path, named: Named, found: Found) -> list[str]:
+    """Clone each listed repository that has no checkout here, and give back those cloned."""
+    checkouts = [
+        remote
+        for path in [*(p for paths in found.components.values() for p in paths), *found.others]
+        if (remote := gitops.origin(path)) is not None
+    ]
+    cloned = []
+    for url in named.components:
+        if any(gitops.same_repository(url, remote) for remote in checkouts):
+            continue
+        if any(
+            gitops.repository_name(remote).casefold() == gitops.repository_name(url).casefold()
+            for remote in checkouts
+        ):
+            continue  # on another remote, which the comparison reports
+        if clone(screen, root, url) is not None:
+            cloned.append(url)
+    return cloned
 
 
 def _check(
     named: list[str], checkouts: list[Mapped], compared: Compared
 ) -> tuple[dict[str, Mapped], list[Mapped]]:
-    """Each named repository's checkout, by its URL, and the checkouts nothing names. One that
-    isn't checked out is missing, and a checkout on another remote of the same name is on the
-    wrong one."""
+    """Each named repository's checkout, by its URL, and the checkouts nothing names. Each named
+    repository that is missing, or checked out from another remote, goes into ``compared``."""
     found = {}
     for url in named:
         match = next((item for item in checkouts if gitops.same_repository(url, item.remote)), None)
@@ -155,7 +181,8 @@ def _check(
             (
                 item
                 for item in loose
-                if gitops.repository_name(item.remote).casefold() == gitops.repository_name(url).casefold()
+                if gitops.repository_name(item.remote).casefold()
+                == gitops.repository_name(url).casefold()
             ),
             None,
         )
@@ -163,69 +190,73 @@ def _check(
             compared.missing.append(url)
             continue
         loose.remove(namesake)
-        compared.wrong.append(f"{namesake.stored}'s origin is {namesake.remote}; the instance lists {url}")
+        compared.wrong.append(
+            f"{namesake.stored}'s origin is {namesake.remote}; the instance lists {url}"
+        )
     return found, loose
 
 
-def compare(named: Named, components: list[Mapped], others: list[Mapped]) -> tuple[Compared, list[Mapped]]:
-    """Every repository the instance names, each component's own and each Managed Repository a
-    component lists, must be checked out, on that remote. A checkout nothing names is only noted.
-    Returns the comparison and each Managed Repository's checkout, mapped to the component that
-    lists it."""
+def compare(named: Named, components: list[Mapped]) -> Compared:
+    """Compare the Component Repositories checked out here with those the instance names. A
+    checkout nothing names is noted but doesn't stop the map being written."""
     compared = Compared()
     _, unnamed = _check(named.components, components, compared)
-    managed, others_unnamed = _check(list(named.managed), others, compared)
     compared.unlisted = [
         f"{item.stored}: {item.remote} isn't a repository the instance lists yet"
-        for item in (*unnamed, *others_unnamed)
+        for item in unnamed
     ]
-    return compared, [replace(item, managed_by=named.managed[url]) for url, item in managed.items()]
+    return compared
 
 
-def setup(start: Path, screen: Screen, approvals: tuple[str, ...]) -> Result:
-    root = start.resolve()
-    where = synced.provider(root)
-    if where is not None:
+def _start_from(screen: Screen, root: Path, found: Found, repository: str) -> None:
+    """Clone the Client Infrastructure Repository from ``repository`` into a folder without
+    it."""
+    paths = found.components.get(INFRASTRUCTURE) or []
+    for path in paths:
+        remote = gitops.origin(path)
+        if remote is None or not gitops.same_repository(remote, repository):
+            raise failed(
+                f"{path.name}, the Client Infrastructure Repository here, is on {remote or 'no remote'}, not "
+                f"{repository}; nothing was written."
+            )
+    if paths:
+        return
+    if clone(screen, root, repository) is None:
         raise failed(
-            f"{root} is in a folder {where} syncs, which rewrites files under Git and Terraform while "
-            "they run.",
-            Next(
-                "dp-instance setup",
-                f"run in an instance folder outside {where}, such as one under your home folder",
-            ),
+            f"GitHub doesn't hold {repository}, or not for this sign-in: check the address with whoever "
+            "asked for the work; nothing was written."
         )
-    screen.begin("the checkouts")
-    existing = None
-    if map_path(root) is not None:
-        try:
-            existing = Instance.load(root)
-        except Stop:
-            existing = None
-    found = scan(root, existing)
-    if not found.components:
-        raise Stop(
-            "failed",
-            "No Component Repository is in this folder. Start from the instance's Client Infrastructure "
-            "Repository: clone it here and run setup again, which reads what the instance has published "
-            "and prints a git clone command for each other repository.",
-            next=START,
-            folder=str(root),
-        )
-    targets.check_floor(
-        {template: paths[0] for template, paths in found.components.items()}, releases_of(root)
-    )
+    screen.labelled("Cloned:", repository)
+
+
+def _existing(root: Path) -> Instance | None:
+    """The repository map here, when there's one that loads."""
+    if map_path(root) is None:
+        return None
+    try:
+        return Instance.load(root)
+    except Stop:
+        return None
+
+
+def _problems(found: Found, existing: Instance | None) -> tuple[str | None, list[str]]:
+    """The instance's key, and what stops the checkouts here being mapped."""
     problems: list[str] = []
     for path in [*(p for paths in found.components.values() for p in paths), *found.others]:
         provider = synced.provider(path)
         if provider is not None:
-            problems.append(f"{path} is in a folder {provider} syncs; move it out, then map it again")
+            problems.append(
+                f"{path} is in a folder {provider} syncs; move it out, then map it again"
+            )
     for template, paths in sorted(found.components.items()):
         if len(paths) > 1:
-            problems.append(f"{template} is checked out twice: {', '.join(str(path) for path in paths)}")
+            problems.append(
+                f"{template} is checked out twice: {', '.join(str(path) for path in paths)}"
+            )
     if INFRASTRUCTURE not in found.components:
         problems.append(
-            "the Client Infrastructure Repository isn't here: clone it into this folder, since setup "
-            "reads what the instance has published through it"
+            "the Client Infrastructure Repository isn't here: setup --repository clones it into this "
+            "folder, since setup reads the instance's list of its repositories through it"
         )
     keys = sorted(found.keys)
     if len(keys) > 1:
@@ -235,7 +266,12 @@ def setup(start: Path, screen: Screen, approvals: tuple[str, ...]) -> Result:
     key = keys[0] if keys else (existing.key if existing else None)
     if key is None and not problems:
         problems.append("no Component Repository here names its Platform Instance Key")
+    return key, problems
 
+
+def _mapped(root: Path, found: Found, problems: list[str]) -> list[Mapped]:
+    """Each component's checkout, as the map holds it; one with no origin goes into
+    ``problems``."""
     repositories: list[Mapped] = []
     for template, paths in sorted(found.components.items()):
         remote = gitops.origin(paths[0])
@@ -245,86 +281,164 @@ def setup(start: Path, screen: Screen, approvals: tuple[str, ...]) -> Result:
         repositories.append(
             Mapped(paths[0].resolve(), stored_path(root, paths[0]), remote, template=template)
         )
-    # Every other checkout, which the registrations may name as a Managed Repository.
-    others = [
-        Mapped(path.resolve(), stored_path(root, path), remote)
-        for path in found.others
-        if (remote := gitops.origin(path)) is not None
-    ]
+    return repositories
 
-    screen.header(
-        "setup: map this instance's repositories", ("instance", key or "unknown"), ("folder", str(root))
-    )
-    named, unread = _listed(found)
-    compared = Compared()
-    if named is not None:
-        compared, managed = compare(named, repositories, others)
-        repositories += managed
-    screen.stage("what setup found")
-    for item in repositories:
-        what = (
-            f"the {item.template} Component Repository"
-            if item.template
-            else f"the Managed Repository {item.managed_by} maintains"
-        )
-        screen.labelled("Found:", Text.assemble((item.stored, "bold"), f": {what}, {item.remote}"))
-    for url in compared.missing:
-        screen.labelled("Missing:", f"{url} (git clone {url} in this folder, then setup again)", "bold red")
-    for line in compared.wrong:
-        screen.labelled("Wrong Remote:", line, "bold red")
-    for line in compared.unlisted:
-        screen.labelled("Not Listed:", line)
-    for line in problems:
-        screen.labelled("Problem:", line, "bold red")
-    screen.labelled(
-        "Compared With:",
-        named.said if named is not None else f"nothing: {unread}",
-    )
-    detail = {
-        "instance": key,
-        "repositories": [item.describe() for item in repositories],
-        "missing": compared.missing,
-        "wrong_remote": compared.wrong,
-        "not_listed": compared.unlisted,
-        "problems": problems,
-        "components_list": unread,
-    }
-    if problems or compared.missing or compared.wrong:
-        clones = tuple(
-            Next(f"git clone {url}", "clones a repository the instance has into this folder")
-            for url in compared.missing
-        )
-        if INFRASTRUCTURE not in found.components:
-            clones = START[:1] + clones
-        raise Stop(
-            "failed",
-            "Setup found problems to fix first; nothing was written.",
-            next=(*clones, Next("dp-instance setup", "maps the repositories again once they're fixed")),
-            **detail,
-        )
-    proposed = Instance(root, key, repositories)
-    document = json.dumps([item.describe() for item in repositories] + [key], sort_keys=True)
-    identifier = hashlib.sha256(document.encode()).hexdigest()[:12]
-    if identifier not in approvals:
-        if not screen.interactive:
-            command = f"dp-instance setup --approve {identifier}"
-            raise Stop(
-                "decision",
-                "Review what setup found, then approve it to write the map.",
-                next=(Next(command, f"writes {MAP_FILE.as_posix()} as shown"),),
-                decision={"id": identifier, "summary": f"write {MAP_FILE.as_posix()}", "resume": command},
-                **detail,
+
+def _incomplete(root: Path, named: Named, found: Found) -> list[str]:
+    """A problem for each checkout of a listed repository that a clone left part way."""
+    problems = []
+    for path in [*(p for paths in found.components.values() for p in paths), *found.others]:
+        remote = gitops.origin(path)
+        if remote is None or not any(
+            gitops.same_repository(url, remote) for url in named.components
+        ):
+            continue
+        reason = gitops.incomplete(path)
+        if reason is not None:
+            problems.append(
+                f"{stored_path(root, path)}, the checkout of {remote}, {reason}, as a clone that "
+                "stopped part way leaves it: remove it, then run setup again, which clones it afresh"
             )
-        if screen.choose([("y", f"write {MAP_FILE.as_posix()}"), ("n", "stop")], "Look good?") != "y":
-            raise Stop("decision", "Nothing was written.", **detail)
-    path = proposed.save()
-    screen.blank()
-    screen.labelled("Written:", str(path))
-    steps = (
-        Next(
-            "dp-instance template-access setup",
-            "restores each mapped template's key from the vault and sets up its access",
+    return problems
+
+
+@dataclass
+class Survey:
+    """What setup found: the checkouts, against the repositories the instance lists."""
+
+    key: str | None
+    repositories: list[Mapped]
+    cloned: list[str]
+    named: Named | None
+    # Why the Membership List can't be read, when it can't.
+    unread: str | None
+    compared: Compared
+    problems: list[str]
+
+    @property
+    def blocked(self) -> bool:
+        """Whether anything stops the map being written."""
+        return bool(self.problems or self.compared.missing or self.compared.wrong)
+
+    def detail(self) -> dict:
+        """What setup found, as its result names it."""
+        return {
+            "instance": self.key,
+            "repositories": [item.describe() for item in self.repositories],
+            "cloned": self.cloned,
+            "missing": self.compared.missing,
+            "wrong_remote": self.compared.wrong,
+            "not_listed": self.compared.unlisted,
+            "problems": self.problems,
+            "components_list": self.unread,
+        }
+
+
+def _show(screen: Screen, survey: Survey) -> None:
+    """Each checkout setup found, with its template and its repository; then each repository it
+    cloned or couldn't, each problem and the components listed."""
+    screen.section(
+        "Repositories:",
+        grouped(
+            (item.stored, fact)
+            for item in survey.repositories
+            for fact in (item.template, item.remote)
         ),
     )
-    screen.continuing(steps)
-    return Result("setup", "done", f"Wrote {MAP_FILE.as_posix()}.", steps, detail)
+    for url in survey.cloned:
+        screen.labelled("Cloned:", url)
+    for url in survey.compared.missing:
+        screen.labelled(
+            "Missing:",
+            f"{url}: GitHub doesn't hold it, or this sign-in can't read it; git clone {url} in this "
+            "folder once it can, then run setup again",
+            "bold red",
+        )
+    for line in survey.compared.wrong:
+        screen.labelled("Wrong Remote:", line, "bold red")
+    for line in survey.compared.unlisted:
+        screen.labelled("Not Listed:", line)
+    for line in survey.problems:
+        screen.labelled("Problem:", line, "bold red")
+    if survey.named is not None:
+        screen.section(
+            f"Components ({COMPONENTS}):", [Text(f"- {key}") for key in survey.named.keys]
+        )
+    else:
+        screen.labelled("Components:", f"not compared: {survey.unread}")
+
+
+def _refusal(survey: Survey, found: Found) -> Stop:
+    """The refusal to write the map while anything blocks it, naming what fixes it."""
+    start = (
+        " To clone the instance's repositories into this folder, run `dp-instance setup "
+        "--repository <Client Infrastructure Repository URL>`."
+        if INFRASTRUCTURE not in found.components
+        else ""
+    )
+    return Stop(
+        "failed",
+        f"Setup found problems to fix first; nothing was written.{start}",
+        **survey.detail(),
+    )
+
+
+def _approve(screen: Screen, survey: Survey, auto_approve: bool) -> None:
+    """Approval to write the map as found: ``auto_approve``, or a yes at a terminal."""
+    if auto_approve:
+        return
+    if not screen.interactive:
+        raise Stop(
+            "decision",
+            "Review what setup found, then approve it to write the map: at a terminal, or with "
+            "--auto-approve.",
+            **survey.detail(),
+        )
+    asked = f"Write the repository map, {MAP_FILE.as_posix()}?"
+    if screen.choose([("y", "write"), ("n", "stop")], asked) != "y":
+        raise Stop("decision", "Nothing was written.", **survey.detail())
+
+
+def setup(
+    start: Path, screen: Screen, auto_approve: bool = False, repository: str | None = None
+) -> Result:
+    root = start.resolve()
+    where = synced.provider(root)
+    if where is not None:
+        raise failed(
+            f"{root} is in a folder {where} syncs, which rewrites files under Git and Terraform while "
+            "they run."
+        )
+    screen.begin("the checkouts")
+    existing = _existing(root)
+    found = scan(root, existing)
+    if repository is not None:
+        _start_from(screen, root, found, repository)
+        found = scan(root, existing)
+    if not found.components:
+        raise Stop(
+            "failed",
+            "No Component Repository is in this folder. Start from the instance's Client Infrastructure "
+            "Repository: setup clones it here, then every other repository it lists.",
+            folder=str(root),
+        )
+    named, unread = _listed(found)
+    cloned = _clone_missing(screen, root, named, found) if named is not None else []
+    if cloned:
+        found = scan(root, existing)
+    key, problems = _problems(found, existing)
+    repositories = _mapped(root, found, problems)
+    screen.header(*([key] if key else []))
+    compared = Compared()
+    if named is not None:
+        compared = compare(named, repositories)
+        problems += _incomplete(root, named, found)
+    survey = Survey(key, repositories, cloned, named, unread, compared, problems)
+    _show(screen, survey)
+    if survey.blocked or key is None:
+        raise _refusal(survey, found)
+    _approve(screen, survey, auto_approve)
+    path = Instance(root, key, repositories).save()
+    screen.blank()
+    screen.labelled("Written:", str(path))
+    return Result("setup", NO_CHANGES, f"Wrote {MAP_FILE.as_posix()}.", survey.detail())

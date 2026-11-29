@@ -1,33 +1,39 @@
 """`dp-instance secret list|set|reload|rotate`: secrets day to day, with no plan and no Terraform.
 
-Each component keeps its own secrets through its secrets steps; dp-instance drives each
-component's `secret` commands and asks for approvals. `list` shows every secret, or one, what
-it's for, who supplies it, what reads it and its state. `set` asks a person at a terminal for
-the fields they supply of one secret, which its component writes as a new version, keeping the
-others, before it restarts the secret's readers. A supplied secret may also change by writing a
-new version in Key Vault, by any means; `reload` then checks its fields by name, restarts the
-readers that are behind and names each it restarted. `rotate` makes a platform-generated
-secret's new value, sets it where it's used, writes it to the vault and restarts its readers.
-Values are never printed. Reading the secrets and each component a command drives are its
-parts, each shown with its time. Each holds the run lock, and names a stopped run under its first
-line.
+Each component keeps its own secrets. dp-instance drives each component's `secret` commands and
+asks for every approval itself, so a component it runs never prompts. When a command stops for a
+decision, dp-instance shows it and, once a person approves it at a terminal or `--auto-approve`
+covers it, runs the command again with `--auto-approve`, which does exactly what was shown.
+Values are never printed.
+
+Each command holds the run lock and runs the components' commands in dp-instance's apply copies
+at `origin/main`, never your checkout, so a secret the release being applied adds is found. A
+supplied secret may also change by a new version written in Key Vault by any means; `reload`
+then restarts the readers that are behind. Components answer by contract number 3: a decision
+to approve or values to supply end `changes`, and a secret a component doesn't declare ends in
+error, `not-mine`.
 """
 
 from __future__ import annotations
 
 import re
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from rich.text import Text
 
-from . import prompts, record, targets
-from .components import Call, Cli, Log, built
-from .outcome import WAITS, Next, Result, Stop, failed
+from . import declaration, places, prompts, record, targets
+from .components import NOT_MINE, Call, Cli, Log, built, each, usage
+from .instance import listed_components
+from .outcome import CHANGES, ERROR, NO_CHANGES, Result, Stop, failed, waiting
+from .screen import Screen
 from .session import Session
 
 # The line a component prints for each secret whose readers it restarted.
 RESTARTED = re.compile(r"\S+: restarted .+\.")
+# The state of a secret that needs nothing done.
+CURRENT = "current"
+# The command that shows one secret in full.
+DETAILS = "dp-instance secret list <name>"
 
 
 @dataclass(frozen=True)
@@ -40,7 +46,19 @@ class Holder:
 
 
 def holders(session: Session, operation: str) -> tuple[list[Holder], record.Record]:
-    manifest = targets.running(session.instance, session.releases)
+    """Each component that may keep secrets in the release `main` records, and the command's run
+    record.
+    """
+    with session.screen.busy("Fetching each repository"):
+        _, copies = places.mains(session.instance)
+    manifest = targets.manifest_of(
+        session.instance,
+        session.releases,
+        places.records(copies),
+        given=tuple(session.candidates()),
+    )
+    targets.refuse_older(manifest, session.releases)
+    targets.refuse_below(manifest)
     run = record.Record.new(
         record.runs_folder(session.instance.state),
         "secret",
@@ -48,21 +66,21 @@ def holders(session: Session, operation: str) -> tuple[list[Holder], record.Reco
         f"secret {operation}",
         manifest_origin=manifest.origin,
     )
-    session.name(run.id)
+    session.name(run)
+    session.screen.run_record(session.relative(run.folder) + "/")
     log = Log(run.log_path)
-    mapped = session.instance.components
+    session.screen.save_to(log.write)
     found = [
-        Holder(repository.key, component.key, Cli(component.command, mapped[repository.key].path, log))
-        for repository in manifest.order
-        if repository.key in mapped
+        Holder(repository.key, component.key, Cli(component.command, copies[repository.key], log))
+        for repository in manifest.listed(listed_components(copies)).order
+        if repository.key in copies
         for component in repository.components
     ]
     return found, run
 
 
 def _listing(session: Session, found: list[Holder], doing: str) -> list[tuple[Holder, dict]]:
-    """Every component's secrets, one component at a time. At a terminal a spinner says which,
-    after ``doing``: "Reading data-engineering's secrets (4 of 8)"."""
+    """Every component's secrets, read one component at a time."""
     screen = session.screen
     secrets = []
     reading = f"{doing} every component's secrets"
@@ -70,43 +88,81 @@ def _listing(session: Session, found: list[Holder], doing: str) -> list[tuple[Ho
         for number, holder in enumerate(found, 1):
             screen.working(f"{doing} {holder.component}'s secrets ({number} of {len(found)})")
             call = holder.cli.run("secret", "list", "--json")
-            if call.status == "usage":
-                continue  # the component keeps no secrets, so it has no `secret` commands
-            if call.status in WAITS:
+            _refuse(holder, call)
+            if usage(call):
+                continue  # a component that keeps no secrets has no `secret` commands
+            if _waits(call):
                 raise _waiting(call)
-            if call.status != "done":
+            if call.status != NO_CHANGES:
                 raise failed(f"{holder.component} couldn't list its secrets: {call.message}")
             secrets += [(holder, event) for event in call.events if event.get("event") == "secret"]
     return secrets
 
 
 def _unknown(name: str) -> Stop:
-    return failed(
-        f"No component keeps a secret named {name}.",
-        Next("dp-instance secret list", "lists every secret"),
-    )
+    return failed(f"No component keeps a secret named {name}.")
+
+
+class _Held(Log):
+    """A log that keeps a command's lines until its answer says how they go in the run's log."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.lines: list[str] = []
+
+    def write(self, line: str) -> None:
+        self.lines.append(line)
+
+
+def _answer(holder: Holder, *arguments: str) -> tuple[Holder, Call]:
+    """A component's answer to a secret command that names one secret.
+
+    A component that doesn't declare the secret ends in error, as its contract says; here that
+    only means another component keeps it, so the run's log says so in a plain line in place of
+    its error.
+    """
+    held = _Held()
+    call: Call | None = None
+    try:
+        call = replace(holder.cli, log=held).run(*arguments)
+    finally:
+        # Written however the call ends, so one that fails to start or is interrupted keeps its
+        # command and what it wrote.
+        if call is not None and call.reason == NOT_MINE:
+            held.lines[1:] = [f"   {call.message}"]
+        for line in held.lines:
+            holder.cli.log.write(line)
+    return holder, call
 
 
 def _ask(found: list[Holder], name: str, *command: str) -> tuple[Holder, Call]:
-    """The component that keeps ``name``, and its answer: every component is asked at once, and
-    one that doesn't declare it answers `not-mine` before any cluster or vault."""
+    """The component that keeps ``name``, and its answer, asking every component at once.
+
+    A component that doesn't declare the secret answers `not-mine` before it reaches any cluster
+    or vault.
+    """
     built([holder.cli for holder in found])
-    with ThreadPoolExecutor(max_workers=len(found)) as pool:
-        answers = list(pool.map(lambda holder: (holder, holder.cli.run("secret", *command, "--json")), found))
-    owners = [(holder, call) for holder, call in answers if call.status not in ("not-mine", "usage")]
+    answers = each(lambda holder: _answer(holder, "secret", *command, "--json"), found)
+    for holder, call in answers:
+        _refuse(holder, call)
+    owners = [
+        (holder, call) for holder, call in answers if not (usage(call) or call.reason == NOT_MINE)
+    ]
     if not owners:
         raise _unknown(name)
     if len(owners) > 1:
-        raise failed(f"{' and '.join(holder.component for holder, _ in owners)} each answer for {name}.")
+        raise failed(
+            f"{' and '.join(holder.component for holder, _ in owners)} each answer for {name}."
+        )
     return owners[0]
 
 
 def _named(found: list[Holder], name: str) -> list[tuple[Holder, dict]]:
     """``name``, read by the component that keeps it."""
     holder, call = _ask(found, name, "list", name)
-    if call.status in WAITS:
+    if _waits(call):
         raise _waiting(call)
-    if call.status != "done":
+    if call.status != NO_CHANGES:
         raise failed(f"{holder.component} couldn't read {name}: {call.message}")
     return [(holder, event) for event in call.events if event.get("event") == "secret"]
 
@@ -118,56 +174,98 @@ def _owner(found: list[Holder], name: str) -> Holder:
 def list_secrets(session: Session, name: str | None) -> Result:
     screen = session.screen
     found, run = holders(session, "list")
-    rows = [("instance", session.instance.key), *([("secret", name)] if name else [])]
-    screen.header("secret list", *rows)
-    session.show_stopped()
+    screen.header(session.instance.key)
     screen.begin("the secrets")
     secrets = _named(found, name) if name else _listing(session, found, "Reading")
-    shown = []
-    for holder, event in secrets:
-        screen.blank()
-        screen.labelled("Secret Name:", Text(str(event.get("name")), style="bold"))
-        if event.get("description"):
-            screen.labelled("Secret Desc:", str(event["description"]))
-        screen.labelled("Component Name:", holder.component)
-        screen.labelled("Secret Vault:", str(event.get("vault")))
-        screen.labelled("Supplied By:", "you" if event.get("supplied_by") == "you" else "the platform")
-        screen.labelled("Read By:", ", ".join(event.get("readers") or []) or "nothing restarts for it")
-        state = str(event.get("state"))
-        screen.labelled("Secret State:", Text(state, style="green" if state == "current" else "yellow"))
-        if not event.get("rotatable"):
-            screen.labelled("Rotation:", "not rotatable")
-        shown.append(
-            {"component": holder.component, **{key: value for key, value in event.items() if key != "event"}}
-        )
-    if not shown:
+    if name:
+        for holder, event in secrets:
+            _show_secret(session.screen, holder, event)
+    elif secrets:
+        _show_secrets(session.screen, secrets)
+    else:
         screen.blank()
         screen.note("No component keeps secrets.")
-    run.complete()
-    return Result("secret list", "done", None, detail={"secrets": shown})
+    shown = [
+        {
+            "component": holder.component,
+            **{key: value for key, value in event.items() if key != "event"},
+        }
+        for holder, event in secrets
+    ]
+    run.complete(NO_CHANGES, None)
+    return Result("secret list", NO_CHANGES, None, detail={"secrets": shown})
 
 
-def _decisions(session: Session, call: Call, approvals: list[str], command: str) -> None:
-    """A component's decision: asked at a terminal, otherwise a stop naming the command."""
+def _supplier(event: dict) -> str:
+    return "you" if event.get("supplied_by") == "you" else "the platform"
+
+
+def _state(event: dict) -> Text:
+    """A secret's state, coloured when it needs action."""
+    state = str(event.get("state"))
+    return Text(state, style="" if state == CURRENT else "yellow")
+
+
+def _show_secrets(screen: Screen, secrets: list[tuple[Holder, dict]]) -> None:
+    """Every secret under its component, a line each: its name, who supplies it and its state."""
+    width = max(len(str(event.get("name"))) for _, event in secrets)
+    supplier = max(len(_supplier(event)) for _, event in secrets)
+    shown = None
+    screen.blank()
+    for holder, event in secrets:
+        if holder != shown:
+            screen.print(Text(holder.component, style="bold"))
+            shown = holder
+        screen.print(
+            Text.assemble(
+                f"- {str(event.get('name')):<{width}}   {_supplier(event):<{supplier}}   ",
+                _state(event),
+            )
+        )
+    behind = sum(event.get("state") != CURRENT for _, event in secrets)
+    said = (
+        "Every secret is current."
+        if not behind
+        else f"{behind} of {len(secrets)} secrets {'isn' if behind == 1 else 'aren'}'t current."
+    )
+    screen.blank()
+    screen.note(said, "green" if not behind else "yellow")
+    screen.labelled("Details:", DETAILS)
+
+
+def _show_secret(screen: Screen, holder: Holder, event: dict) -> None:
+    """One secret in full: what it's for, where it's kept, who supplies and reads it, its state."""
+    screen.blank()
+    screen.print(Text(str(event.get("name")), style="bold"))
+    if event.get("description"):
+        screen.note(str(event["description"]))
+    screen.labelled("Component:", holder.component)
+    screen.labelled("Vault:", str(event.get("vault")))
+    screen.labelled("Supplied by:", _supplier(event))
+    screen.labelled("Read by:", ", ".join(event.get("readers") or []) or "nothing restarts for it")
+    screen.labelled("State:", _state(event))
+    if not event.get("rotatable"):
+        screen.labelled("Rotation:", "not rotatable")
+
+
+def _approve(session: Session, call: Call, command: str, restarts: str | None) -> None:
+    """Show a component's decision and ask a person at a terminal to approve it.
+
+    ``restarts`` names the readers a rotation restarts. Without a terminal, stop, naming the
+    command to run at one or with `--auto-approve`.
+    """
     decision = (call.result or {}).get("decision") or {}
-    identifier = decision.get("id")
-    if not identifier or identifier in approvals:
-        raise failed(f"The component stopped for a decision it can't take: {call.message}")
     screen = session.screen
     screen.blank()
-    screen.labelled("Decision:", f"{decision.get('summary')} ({identifier})", "bold yellow")
+    screen.labelled("Decision:", str(decision.get("summary")), "bold yellow")
+    if restarts is not None:
+        screen.labelled("Restarts:", restarts)
     if session.interactive:
         if screen.choose([("y", "go ahead"), ("n", "stop")], "Approve?") == "y":
-            approvals.append(identifier)
             return
         raise Stop("decision", "Not approved; nothing more was done.")
-    resume = f"{command} " + " ".join(f"--approve {item}" for item in dict.fromkeys([*approvals, identifier]))
-    raise Stop(
-        "decision",
-        f"{decision.get('summary')}: needs approval.",
-        next=(Next(resume, "goes ahead with exactly that"),),
-        decision={**decision, "resume": resume},
-    )
+    said = f"{decision.get('summary')}: needs approval, at a terminal or with --auto-approve."
+    raise Stop("decision", said)
 
 
 def _drive(
@@ -176,128 +274,153 @@ def _drive(
     arguments: list[str],
     command: str,
     values: dict[str, dict[str, str]] | None = None,
+    restarts: str | None = None,
 ) -> tuple[Call, list[str]]:
-    """Run a component's secret command, asking for each decision it stops for; ``values`` a
-    person supplied go to every run's stdin. Returns the last call and every `<secret>:
-    restarted <readers>.` line: a call that stops for a later secret's decision may already
-    have restarted an earlier one's readers, which shows then."""
-    approvals = list(session.options.approvals)
+    """Run a component's secret command, approving its decision here, and return the last call.
+
+    Once approved, the command runs again with `--auto-approve`, which the component takes as the
+    approval. A command for one secret stops for one decision, so a decision after approval is
+    refused. ``values`` go to every run's stdin. Every `<secret>: restarted <readers>.` line the
+    runs print is returned too.
+    """
     restarted: list[str] = []
+    auto = session.options.auto_approve
+    approved = False
     while True:
-        extra = [part for identifier in dict.fromkeys(approvals) for part in ("--approve", identifier)]
-        if session.options.auto_approve:
-            extra.append("--auto-approve")
-        call = holder.cli.run(*arguments, "--json", *extra, stdin=values)
+        call = holder.cli.run(
+            *arguments, "--json", *(["--auto-approve"] if auto else []), stdin=values
+        )
         lines = [line.strip() for line in call.stderr if RESTARTED.fullmatch(line.strip())]
         restarted += lines
-        if call.status == "decision":
-            for line in lines:
-                session.screen.note(line)
-            _decisions(session, call, approvals, command)
-            continue
-        return call, restarted
+        decision = (call.result or {}).get("decision") if call.status == CHANGES else None
+        if not decision:
+            return call, restarted
+        said = decision.get("summary") or "it named no summary"
+        if approved:
+            raise failed(f"The component stopped for a decision it can't take: {said}")
+        if auto:
+            raise Stop(
+                "decision",
+                f"{said}: --auto-approve doesn't cover it, which needs a person at a terminal.",
+            )
+        for line in lines:
+            session.screen.note(line)
+        _approve(session, call, command, restarts)
+        auto = approved = True
 
 
 def _report(session: Session, holder: Holder, call: Call, command: str) -> Result:
+    _refuse(holder, call)
     screen = session.screen
     for line in call.stderr:
         if line.strip():
             screen.note(line)
-    if call.status == "done":
-        return Result(command, "done", f"{holder.component}: done.")
-    if call.status in WAITS:
+    if call.status == NO_CHANGES:
+        return Result(command, NO_CHANGES, f"{holder.component}: done.")
+    if _waits(call):
         raise _waiting(call)
     raise failed(f"{holder.component}: {call.message}")
 
 
+def _waits(call: Call) -> bool:
+    """Whether a component's secret command waits on something outside it, such as a sign-in."""
+    return bool(call.waiting) and call.status in (CHANGES, ERROR)
+
+
 def _waiting(call: Call) -> Stop:
-    """A component's stop for a sign-in, values or runs, as the command's own; a sign-in names
-    the command that renews it."""
-    if call.status != "sign-in":
-        return Stop(call.status, call.message)
-    command = ((call.result or {}).get("sign_in") or {}).get("command") or "az login"
-    return Stop(
-        "sign-in",
-        call.message,
-        sign_in={"command": command},
-        next=(Next(command, "renews the sign-in; then run the command again"),),
-    )
+    """The command's stop for what a component waits on, naming what a person runs first."""
+    return waiting(call.message, command=call.waiting.get("command"))
 
 
 def reload(session: Session, name: str | None) -> Result:
     found, run = holders(session, "reload")
-    session.screen.header("secret reload", ("instance", session.instance.key))
-    session.show_stopped()
+    session.screen.header(session.instance.key)
     session.screen.begin("the secrets")
     command = "dp-instance secret reload" + (f" {name}" if name else "")
-    chosen = (
-        [_owner(found, name)]
-        if name
-        else [holder for holder in found if holder.cli.run("secret", "list", "--json").status != "usage"]
-    )
+    if name:
+        chosen = [(_owner(found, name), name)]
+    else:
+        # One secret at a time, so each one's restarts are asked for in turn.
+        chosen = [
+            (holder, str(event.get("name")))
+            for holder, event in _listing(session, found, "Reading")
+            if event.get("state") != CURRENT
+        ]
     restarted = []
-    for holder in chosen:
-        session.screen.begin(holder.component)
-        session.screen.blank()
-        session.screen.labelled("Component Name:", Text(holder.component, style="bold"))
-        call, lines = _drive(session, holder, ["secret", "reload", *([name] if name else [])], command)
+    shown = None
+    for holder, secret in chosen:
+        if holder != shown:
+            session.screen.begin(holder.component)
+            session.screen.blank()
+            session.screen.labelled("Component Name:", Text(holder.component, style="bold"))
+            shown = holder
+        call, lines = _drive(session, holder, ["secret", "reload", secret], command)
         _report(session, holder, call, "secret reload")
         restarted += lines
-    run.complete()
-    return Result("secret reload", "done", " ".join(restarted) or "No reader was behind.")
+    message = " ".join(restarted) or "No reader was behind."
+    run.complete(NO_CHANGES, message)
+    return Result("secret reload", NO_CHANGES, message)
 
 
 def rotate(session: Session, name: str) -> Result:
     found, run = holders(session, "rotate")
-    session.screen.header("secret rotate", ("instance", session.instance.key), ("secret", name))
-    session.show_stopped()
+    session.screen.header(session.instance.key)
     session.screen.begin("the secrets")
-    holder = _owner(found, name)
+    ((holder, event),) = _named(found, name)
     session.screen.begin(holder.component)
     session.screen.blank()
     session.screen.labelled("Component Name:", Text(holder.component, style="bold"))
-    call, _ = _drive(session, holder, ["secret", "rotate", name], f"dp-instance secret rotate {name}")
+    # A rotation restarts every reader, since each started before the new version.
+    restarts = ", ".join(event.get("readers") or []) or "nothing reads it"
+    command = f"dp-instance secret rotate {name}"
+    call, _ = _drive(session, holder, ["secret", "rotate", name], command, restarts=restarts)
     result = _report(session, holder, call, "secret rotate")
-    run.complete()
+    run.complete(result.status, result.message)
     return result
 
 
-def set_secret(session: Session, name: str) -> Result:
-    """Ask the owner which fields a person supplies, ask for each at the terminal, then have
-    the owner write them, asking for its restarts as `reload` does."""
+def set_secret(session: Session, name: str, given: prompts.Given) -> Result:
+    """Take a secret's values from the command line or a person at a terminal, and have its
+    component write them.
+
+    The values go to the component alone. With every field given, nothing is asked but the
+    restarts, which are asked for as `reload` does.
+    """
     found, run = holders(session, "set")
     screen = session.screen
-    screen.header("secret set", ("instance", session.instance.key), ("secret", name))
-    session.show_stopped()
+    screen.header(session.instance.key)
     command = f"dp-instance secret set {name}"
-    if not session.interactive:
-        raise Stop(
-            "values",
-            f"secret set needs a terminal: a person types {name}'s values, which never pass through "
-            "an agent.",
-            next=(
-                Next(
-                    command,
-                    "run by a person at a terminal: asks for each value with a hidden prompt and hands it "
-                    "to the component alone",
-                ),
-            ),
-        )
     screen.begin("the secrets")
     with screen.busy(f"Asking which component keeps {name}"):
-        holder, asked = _ask(found, name, "set", name, "--no-sections")
+        holder, asked = _ask(found, name, "set", name)
     screen.begin(holder.component)
     screen.blank()
     screen.labelled("Component Name:", Text(holder.component, style="bold"))
     supply = ((asked.result or {}).get("values") or {}).get("supply")
-    if asked.status != "values" or not supply:
+    if asked.status != CHANGES or not supply:
         _report(session, holder, asked, "secret set")
         raise failed(f"{holder.component} named no values to supply for {name}.")
+    prompts.check(supply, given)
+    left = prompts.missing(supply, given)
+    if left and not session.interactive:
+        raise prompts.refuse_missing(left)
+    # Giving every value states the intent to set it, so another command's lock isn't asked about.
+    session.beside_lock(asked=bool(left))
     screen.blank()
     screen.note(f"The values go to {holder.cli.command} alone, and nowhere else.")
-    values = prompts.supply(screen, supply)
+    values = prompts.supply(screen, supply, given)
     screen.blank()
-    call, restarted = _drive(session, holder, ["secret", "set", name, "--values-from-stdin"], command, values)
+    call, restarted = _drive(
+        session, holder, ["secret", "set", name, "--values-from-stdin"], command, values
+    )
     _report(session, holder, call, "secret set")
-    run.complete()
-    return Result("secret set", "done", " ".join([f"{name}: set.", *restarted]))
+    message = " ".join([f"{name}: set.", *restarted])
+    run.complete(NO_CHANGES, message)
+    return Result("secret set", NO_CHANGES, message)
+
+
+def _refuse(holder: Holder, call: Call) -> None:
+    """Stop for a component that can't run its secret commands yet, naming what comes first."""
+    refused = declaration.refusal(call.result or {}, holder.cli.command)
+    if refused is not None:
+        raise refused

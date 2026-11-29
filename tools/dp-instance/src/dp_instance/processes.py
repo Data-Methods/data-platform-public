@@ -2,9 +2,9 @@
 
 Every tool runs from an argument list, never a shell, with its output read as UTF-8, so the
 same call works on Windows, macOS and Linux. A tool's own TLS, proxy and credential settings
-apply; dp-instance's only web requests of its own are to the instance's shared run record, in
-`blobs`. The instance's template access rules reach Git through its environment configuration,
-`GIT_CONFIG_COUNT`, in every tool dp-instance starts and nowhere else.
+apply. dp-instance's only web requests of its own go to the instance's shared state, in `blobs`.
+The instance's template access rules reach Git through `GIT_CONFIG_COUNT` in the environment of
+every tool dp-instance starts, and nowhere else.
 """
 
 from __future__ import annotations
@@ -18,11 +18,11 @@ from pathlib import Path
 
 from .outcome import failed
 
-# The Git configuration every tool dp-instance starts takes, as (key, value) pairs.
+# Git configuration for every tool dp-instance starts, as (key, value) pairs.
 _git_configuration: tuple[tuple[str, str], ...] = ()
 
-# How many component processes plan phases at once: the drift check's and `verify`'s.
-PHASES_AT_ONCE = 6
+# How many component processes plan steps at once, in the plan pass.
+STEPS_AT_ONCE = 6
 
 
 def configure_git(entries: Iterable[tuple[str, str]]) -> None:
@@ -50,18 +50,46 @@ class Completed:
 
 
 def executable(name: str) -> str:
-    """The tool's full path; a Windows `.cmd` shim, such as the Azure CLI's, runs only by its
-    full path."""
+    """The tool's full path."""
     found = shutil.which(name)
     if found is None:
         raise failed(f"{name} was not found on PATH. Install it, then run the command again.")
     return found
 
 
+def _az_command(*arguments: str) -> list[str]:
+    """The argument list that starts the installed Azure CLI with these arguments, without a
+    shell."""
+    found = executable("az")
+    launcher = Path(found)
+    if launcher.suffix.lower() not in {".bat", ".cmd"}:
+        return [found, *arguments]
+    # Only Windows resolves az, through PATHEXT, to a batch launcher. A batch file runs through
+    # cmd.exe, which re-parses the arguments and splits them at an unquoted "&". The launcher only
+    # runs `..\python.exe -IBm azure.cli`, so running that Python directly keeps every argument
+    # intact. `-X utf8` makes it write UTF-8, not the Windows code page, since -I ignores
+    # PYTHONUTF8.
+    python = launcher.parent.parent / "python.exe"
+    if not python.is_file():
+        raise failed(
+            f"The Azure CLI's Python wasn't found for {launcher}: {python}. Install the Azure CLI "
+            "from its MSI, winget or ZIP package, then run the command again; a pip, pipx or "
+            "uv tool install isn't supported."
+        )
+    return [str(python), "-X", "utf8", "-IBm", "azure.cli", *arguments]
+
+
+def _command(name: str, *arguments: str) -> list[str]:
+    """The argument list that starts the tool with these arguments, without a shell."""
+    return _az_command(*arguments) if name == "az" else [executable(name), *arguments]
+
+
 def environment() -> dict[str, str]:
-    """The environment for a tool: this one, without a virtual environment that isn't the
-    tool's, with Python's text streams in UTF-8 for any Python a tool starts, and with the Git
-    configuration entries passed to dp-instance's tools after any this environment holds."""
+    """The environment a tool runs in: this process's, with UTF-8 Python and the Git entries added.
+
+    `VIRTUAL_ENV` is dropped because dp-instance's own virtual environment isn't the tool's. The
+    Git entries are numbered after any `GIT_CONFIG_COUNT` already holds, so they add to them.
+    """
     values = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
     values["PYTHONUTF8"] = "1"
     if _git_configuration:
@@ -74,16 +102,18 @@ def environment() -> dict[str, str]:
     return values
 
 
-def output(name: str, *arguments: str, cwd: Path | None = None) -> bytes | None:
-    """Run one tool to completion and return what it wrote to stdout as bytes, exactly; None
-    when it fails."""
+def output(
+    name: str, *arguments: str, cwd: Path | None = None, input: bytes | None = None
+) -> bytes | None:
+    """Run one tool to completion and return its stdout as exact bytes, or None if it fails."""
     try:
         process = subprocess.run(
-            [executable(name), *arguments],
+            _command(name, *arguments),
             cwd=cwd,
+            input=input,
             capture_output=True,
             env=environment(),
-            stdin=subprocess.DEVNULL,
+            stdin=None if input is not None else subprocess.DEVNULL,
         )
     except OSError as error:
         raise failed(f"{name} could not start: {error.strerror or error}.") from None
@@ -98,11 +128,11 @@ def run(
     check: bool = True,
     timeout: float | None = None,
 ) -> Completed:
-    """Run one tool to completion and return its output; ``check`` stops on a failure,
-    naming the tool's own first line of error, and ``timeout`` on a tool that takes longer."""
+    """Run one tool to completion and return its output, stopping the command on a failure
+    when ``check`` is set."""
     try:
         process = subprocess.run(
-            [executable(name), *arguments],
+            _command(name, *arguments),
             cwd=cwd,
             input=input,
             capture_output=True,
