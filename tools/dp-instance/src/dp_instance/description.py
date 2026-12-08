@@ -1,32 +1,29 @@
-"""A pull request's description: what keeps another's words inert in it, and how it fits.
+"""What dp-instance writes on a pull request: its description, and the plan in a comment of
+its own, with what keeps another's words inert in each and how each fits.
 
 Commit subjects, a component's words and paths were written elsewhere, so each is in a code block
 or a code span, where a mention, a reference, HTML or a keyword such as `closes` does nothing and
 can't end its block.
 
-What doesn't fit is cut in order, a line saying so: the plan's end, then the merged list's, then the
-commits', then that of the files restored. The pull requests and what a reviewer does are never cut.
+What doesn't fit is cut in order, a line saying so: in a comment, the plan's end, then the merged
+list's; in a description, the files restored. The pull requests and what a reviewer does are never
+cut.
 """
 
 from __future__ import annotations
 
-import itertools
 import re
 from collections.abc import Callable, Sequence
 
 from . import running
 
-# The plan's markers, its heading, and what stands in for it.
+# The comment's marker, which starts it, and its plan's heading.
 PLAN_START = "<!-- dp-instance plan -->"
-PLAN_END = "<!-- /dp-instance plan -->"
 PLAN_HEADING = "Plan of the whole platform:"
-NOT_PLANNED = (
-    f"{PLAN_HEADING} not planned. `dp-instance plan --open --update-pull-requests` plans this change "
-    "and writes its plan here."
-)
-CUT = "The rest of the plan doesn't fit here: `dp-instance plan --open` shows it."
 RESTORED = "Files restored over an edit:"
 NO_ROOM = f"{PLAN_HEADING} no room for it here."
+# How a branch's pull requests merge.
+TOGETHER = "Merge them together, once every one is approved."
 # GitHub takes about 65,536 characters, counted as UTF-16 units; this leaves a margin.
 LIMIT = 64_000
 
@@ -42,7 +39,7 @@ def _fence(text: str, least: int) -> str:
 
 
 def _quoted(text: str) -> str:
-    # dp-instance finds its own markers in a description wherever they are.
+    # dp-instance finds its own comment by its marker, which another's words never hold.
     return text.replace("<!--", "<!-")
 
 
@@ -79,85 +76,70 @@ def listed(lines: Sequence[str], kept: int) -> str:
     return block([*lines[:kept], *more])
 
 
-def _section(report: Sequence[str] | None, kept: int, merged: Sequence[str], shown: int) -> str:
-    """What the markers hold, with ``kept`` lines of the report and ``shown`` merged commits."""
+def cut(command: str) -> str:
+    """What ends a plan cut to fit, naming the command that shows the rest."""
+    return f"The rest of the plan doesn't fit here: `{command}` shows it."
+
+
+def _section(
+    report: Sequence[str], kept: int, merged: Sequence[str], shown: int, command: str
+) -> str:
+    """The plan, with ``kept`` lines of the report and ``shown`` merged commits."""
     above = f"{running.MERGED}\n\n{listed(merged, shown)}\n\n" if merged else ""
-    if report is None:
-        return f"{above}{NOT_PLANNED}"
     if not kept:
         return f"{above}{NO_ROOM}"
-    cut = f"\n\n{CUT}" if kept < len(report) else ""
-    return f"{above}{PLAN_HEADING}\n\n{block(report[:kept])}{cut}"
+    rest = f"\n\n{cut(command)}" if kept < len(report) else ""
+    return f"{above}{PLAN_HEADING}\n\n{block(report[:kept])}{rest}"
 
 
-def _fitted(report: Sequence[str] | None, merged: Sequence[str], room: int) -> str:
-    """What the markers hold in ``room``, the report's end cut first, then the merged list's."""
-    lines = len(report) if report is not None else 0
-    kept = most(lines, lambda count: size(_section(report, count, merged, len(merged))) <= room)
-    if kept is not None:
-        return _section(report, kept, merged, len(merged))
-    shown = most(len(merged), lambda count: size(_section(report, 0, merged, count)) <= room)
-    return _section(report, 0, merged, shown) if shown is not None else NO_ROOM
-
-
-def with_plan(
-    body: str, report: str | None, merged: running.Merged = running.NOTHING
-) -> str | None:
-    """A description with what is merged and not applied, then the plan's ``report``, or that it
-    isn't planned, between its markers, the rest unchanged; None when the rest leaves no room.
-
-    With no markers, the section is added at the end. The section runs from the last start
-    marker before the first end marker to that end marker.
-    """
-    end = body.find(PLAN_END)
-    start = body.rfind(PLAN_START, 0, end) if end != -1 else -1
-    if start != -1:
-        before, after = body[:start], body[end + len(PLAN_END) :]
-    else:
-        gap = "" if not body else ("\n" if body.endswith("\n") else "\n\n")
-        before, after = f"{body}{gap}", "\n"
-    around = size(f"{before}{PLAN_START}\n\n{PLAN_END}{after}")
-    lines = [line.plain for line in merged.lines()]
-    section = _fitted(
-        report.split("\n") if report is not None else None, lines, max(LIMIT - around, 0)
-    )
-    found = f"{before}{PLAN_START}\n{section}\n{PLAN_END}{after}"
-    return found if size(found) <= max(LIMIT, size(body)) else None
-
-
-def said_restored(body: str) -> list[str]:
-    """The lines of a description's list of files restored, as `composed` wrote them."""
-    lines = body.split("\n")
-    if RESTORED not in lines:
-        return []
-    after = lines[lines.index(RESTORED) + 1 :]
-    return list(itertools.takewhile(lambda line: line.startswith("- "), after))
-
-
-def composed(
-    what: Sequence[str],
-    commits: Sequence[str],
-    rest: Sequence[str],
-    restored: Sequence[str],
-    report: str | None,
+def comment(
+    report: str,
     merged: running.Merged,
-) -> str:
-    """A whole description: ``what`` the change is, its ``commits``, when it is told by them, the
-    ``rest``, the files ``restored``, then the plan. The commits are cut only once the plan and the
-    merged list are, and the files restored only once the commits are."""
+    said: str,
+    command: str,
+    pulls: Sequence[str],
+    own: str,
+    planned: Sequence[str],
+    notes: Sequence[str] = (),
+) -> str | None:
+    """The comment holding the plan of ``said`` on its pull request at ``own``: the marker, the
+    commit planned in each repository, ``planned``, any ``notes`` on it, the target's or branch's
+    pull requests, ``pulls``, what is merged and not applied, then the plan's ``report``, cut to
+    fit with ``command`` naming the rest; None when even those leave no room for it."""
+    head = [
+        PLAN_START,
+        f"Plan of {span(said)}, each other repository at main.",
+        *planned,
+        *notes,
+        "",
+        f"Its pull requests. {TOGETHER.rstrip('.')}:",
+        *(f"- {url}{' (this one)' if url == own else ''}" for url in pulls),
+        "",
+        "",
+    ]
+    above = "\n".join(head)
+    lines = report.split("\n")
+    shown = [line.plain for line in merged.lines()]
+    room = LIMIT - size(above) - 1
 
-    def body(shown: int, named: int) -> str:
-        told = [listed(commits, shown), ""] if commits else [""]
+    def fits(kept: int, listed: int) -> bool:
+        return size(_section(lines, kept, shown, listed, command)) <= room
+
+    kept = most(len(lines), lambda count: fits(count, len(shown)))
+    if kept is not None:
+        return f"{above}{_section(lines, kept, shown, len(shown), command)}\n"
+    listed = most(len(shown), lambda count: fits(0, count))
+    return f"{above}{_section(lines, 0, shown, listed, command)}\n" if listed is not None else None
+
+
+def composed(what: Sequence[str], rest: Sequence[str], restored: Sequence[str]) -> str:
+    """A whole description: ``what`` the change is, the ``rest``, then the files ``restored``,
+    cut to fit."""
+
+    def body(named: int) -> str:
         more = [f"- and {len(restored) - named} more"] if named < len(restored) else []
         files = ["", RESTORED, *restored[:named], *more] if restored else []
-        return "\n".join([*what, *told, *rest, *files, ""])
+        return "\n".join([*what, "", *rest, *files, ""])
 
-    least = size(f"\n{PLAN_START}\n{NO_ROOM}\n{PLAN_END}\n")
-
-    def fits(shown: int, named: int) -> bool:
-        return size(body(shown, named)) + least <= LIMIT
-
-    shown = most(len(commits), lambda count: fits(count, len(restored)))
-    named = len(restored) if shown is not None else most(len(restored), lambda n: fits(0, n))
-    found = body(shown or 0, named or 0)
-    return with_plan(found, report, merged) or found
+    named = most(len(restored), lambda count: size(body(count)) <= LIMIT)
+    return body(named or 0)

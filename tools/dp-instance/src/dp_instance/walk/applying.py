@@ -4,8 +4,11 @@ The saved plan is the approval, as a Terraform plan file is: once its decisions 
 step's apply runs with that plan, applies exactly it and asks nothing. At a terminal one question
 covers every change: it follows the plan's report, which lists each step whose plan changes
 something, and counts them. `--auto-approve`
-covers only changes that destroy nothing; each destroy or replacement still needs a person at a
-terminal. Without a terminal, a change not covered ends the apply before anything applies, exit 2.
+covers only changes that destroy nothing; each destroy or replacement still asks a person at a
+terminal, unless `--approve-destroys` is given too, which covers each one the plan names: those are
+shown, and the run's record lists them as each step applies. A destroy that names nothing always
+asks. Without a terminal, a change not covered ends the apply before anything applies, exit 2,
+naming the command to run next. Ctrl-C at a question stops the apply, exit 2, as a "no" does.
 
 The steps then go in the platform's order, where "depends on" means the graph's edges alone. A
 deferred or blocked step, or one that depends on a step whose apply said `defer`, is planned
@@ -20,9 +23,8 @@ and ends exit 2 naming it while it doesn't pass. A check that doesn't block hold
 nothing back and is listed at the end. A step in error, or whose saved plan is stale, ends the
 apply, exit 1, with nothing after it applied; one that waits on running work ends it, exit 2.
 Once a component's last step is done, its applied commit is recorded (`outputs mark-applied`).
-An apply that finishes clears the change it applied (`finish`); one that ends otherwise leaves
-the next apply nothing but the platform as it is, and one that began its walk names how it
-stopped (`stopped`), as the line under the change it applies.
+An apply that finishes runs what its command finishes with (`finish`); one that ends otherwise
+leaves the next apply nothing but the platform as it is.
 
 Each step the walk runs is shown once, at how it ends: its line, its plan's counts, and why when
 it didn't pass, is held back or waits. A step in error says only `error`; its ending says why.
@@ -94,6 +96,8 @@ APPLIED = "applied"
 # How a step's apply ends before the step finishes: a decision nobody approved, or running work.
 DECIDING = "deciding"
 WAITING = "waiting"
+# The reason an apply a person interrupted stopped, as its record keeps it.
+INTERRUPTED = "interrupted"
 # Words in a component's apply error meaning its saved plan is stale: a native step's plan
 # changed, a Terraform step's inputs or sources changed, or Terraform found the state moved. The
 # engine gives no reason code for it, so the message is matched.
@@ -110,6 +114,10 @@ IN_TURN = [("y", "apply"), ("n", "stop here")]
 RETRY = [("r", "retry"), ("q", "stop")]
 # What replaces those answers once `r` is pressed, so the screen reads as what happened.
 RETRYING = "retrying..."
+# Below the opening plan's destroys that `--approve-destroys` lets through.
+APPROVED_BY_FLAG = "Approved by --approve-destroys."
+# The run record's list of the destroys `--approve-destroys` let through, a step each.
+APPROVED_DESTROYS = "approved_destroys"
 
 
 def stale(message: str | None) -> bool:
@@ -120,6 +128,14 @@ def stale(message: str | None) -> bool:
 def covered(decision: dict) -> bool:
     """Whether `--auto-approve` covers a decision: it destroys nothing."""
     return not destroys(decision)
+
+
+def named_destroys(decision: dict) -> bool:
+    """Whether `--approve-destroys` covers a decision: it destroys and names what it destroys.
+
+    One that names nothing is left to a person, since the run's record couldn't list it.
+    """
+    return destroys(decision) and bool(decision.get("destroyed"))
 
 
 def counts(block: Block, decisions: Sequence[dict], summary: str | None) -> None:
@@ -224,11 +240,13 @@ class Applying:
         graph: Graph,
         opening: Sequence[Planned],
         *,
+        command: str,
         auto_approve: bool,
-        finish: Callable[[], None],
-        stopped: Callable[[str], None] | None = None,
+        approve_destroys: bool = False,
+        finish: Callable[[], None] | None = None,
         marking: bool = True,
         on_applied: Callable[[Node, Applied], None] | None = None,
+        before_applying: Callable[[], None] | None = None,
     ):
         self.planning = planning
         self.session = planning.session
@@ -240,11 +258,19 @@ class Applying:
         self.opening = {item.id: item for item in opening}
         # Each step's latest ending: its opening plan's, until it plans or runs again.
         self.latest = dict(self.opening)
+        # The command a stop names to run next.
+        self.command = command
         self.auto = auto_approve
-        # The digests of the approved decisions, and whether a person answered yes to the
+        # `--approve-destroys` counts only with `--auto-approve`, as the command line requires.
+        self.destroys_approved = auto_approve and approve_destroys
+        # The digests of the approved decisions, those of them that destroy and that the flag
+        # approved, which the run's record lists, and whether a person answered yes to the
         # opening question, which covers a later change that destroys nothing.
         self.approved: set[str] = set()
+        self.by_flag: set[str] = set()
         self.said_yes = False
+        # Whether a person interrupted a question, which stops the apply as a "no" does.
+        self.interrupted = False
         # The steps that applied, and those whose apply said `defer`: what a deferring step
         # applied changes what its dependents' opening plans read, so they are planned again.
         self.applied: set[str] = set()
@@ -253,14 +279,12 @@ class Applying:
         self.blocking: set[str] = set()
         self.held: dict[str, str] = {}
         self.finish = finish
-        # What a walk that began and stopped says of how, as the line under the change, and
-        # whether it stopped at a step that waits on running work, which writes none.
-        self.stopped = stopped
-        self.waiting = False
         # Whether each component's applied commit is recorded once its last step is done, and
         # what runs after a step's apply that the walk goes on from.
         self.marking = marking
         self.on_applied = on_applied
+        # What runs once, before the first step's apply starts; a stop there applies nothing.
+        self.before_applying = before_applying
         # The steps held back behind a blocking check that didn't pass, which are counted, not
         # shown.
         self.blocked: set[str] = set()
@@ -279,17 +303,22 @@ class Applying:
 
     # The question -----------------------------------------------------------------------
 
+    def by_flag_covers(self, decision: dict) -> bool:
+        """Whether `--approve-destroys` lets a destroy through: given with `--auto-approve`, and
+        the decision names what it destroys."""
+        return self.destroys_approved and named_destroys(decision)
+
     def covers(self, decision: dict) -> bool:
         """Whether a decision is approved without a question: it destroys nothing, and
-        `--auto-approve` or the opening yes covers it."""
-        return (self.auto or self.said_yes) and covered(decision)
+        `--auto-approve` or the opening yes covers it, or `--approve-destroys` covers it."""
+        return ((self.auto or self.said_yes) and covered(decision)) or self.by_flag_covers(decision)
 
     def covers_in_turn(self, decision: dict) -> bool:
         """Whether a decision of a plan made in its turn is approved without a question: it
         destroys nothing, and `--auto-approve` covers it, or the opening yes as
-        `settings.ASK_AGAIN_FOR_DEFERRED_STEPS` says."""
+        `settings.ASK_AGAIN_FOR_DEFERRED_STEPS` says; or `--approve-destroys` covers it."""
         opening = self.said_yes and ASK_AGAIN_FOR_DEFERRED_STEPS == ONLY_IF_DESTROYING
-        return (self.auto or opening) and covered(decision)
+        return ((self.auto or opening) and covered(decision)) or self.by_flag_covers(decision)
 
     def shown(self) -> list[Planned]:
         """What the question shows: each step with changes, those that destroy first, then each
@@ -312,7 +341,8 @@ class Applying:
         whether the answer is yes.
 
         The opening question counts the steps the plan's report lists above it; any other is
-        about one step, which it shows first when ``show``, as the report didn't.
+        about one step, which it shows first when ``show``, as the report didn't. Ctrl-C at the
+        question is a "no" that marks the apply interrupted.
         """
         if opening:
             # It counts what the report lists above it, each step once, so the two tie out.
@@ -320,10 +350,22 @@ class Applying:
         else:
             (planned,) = steps
             if show:
-                self.screen.lines([Text(), *self.planning.change_lines(planned)])
+                self.show_change(planned)
             said = f"Apply {named(planned.node)}'s change?"
+        self.show_destroys(steps)
+        try:
+            return self.screen.choose(choices, said) == "y"
+        except KeyboardInterrupt:
+            self.interrupted = True
+            return False
+
+    def show_change(self, planned: Planned) -> None:
+        """Show one step's change, as the plan's report shows each."""
+        self.screen.lines([Text(), *self.planning.change_lines(planned)])
+
+    def show_destroys(self, steps: Sequence[Planned]) -> None:
+        """List what the steps destroy, replace or revoke, by step."""
         self.screen.section(DESTROYS, grouped(destroyed(steps)), "bold yellow")
-        return self.screen.choose(choices, said) == "y"
 
     def left_of(self, planned: Planned) -> Left:
         """A change or a deferred step left unapproved."""
@@ -332,11 +374,19 @@ class Applying:
             return Left(planned.id, DEFERRED, summary)
         return Left(planned.id, CHANGE, planned.summary or "has changes")
 
+    def run_next(self) -> str:
+        """The sentence naming the command to run next at a stop that needs a person."""
+        if self.auto:
+            return f"Run `{self.command}` at a terminal."
+        return f"Run `{self.command}` at a terminal, or `{self.command} --auto-approve`."
+
     def unattended(self) -> str:
-        """Why a change stops an apply without a terminal."""
+        """Why a change shown stops an apply without a terminal."""
         if not self.auto:
-            return "needs approval, at a terminal or with --auto-approve"
-        return "destroys or replaces, which needs a person at a terminal"
+            return "the changes shown need approval"
+        if self.destroys_approved:
+            return "a change shown destroys something it doesn't name"
+        return "a change shown destroys or replaces"
 
     def question(self) -> Ending | None:
         """Ask once whether to apply the changes, listing each destroy or replacement; None once
@@ -366,14 +416,37 @@ class Applying:
                 return self.declined(shown)
         elif uncovered or waiting:
             left = [self.left_of(item) for item in shown]
-            said = (
-                f"a change shown {self.unattended()}"
-                if self.auto
-                else "the changes shown need approval, at a terminal or with --auto-approve"
-            )
-            return Ending(CHANGES, f"Nothing was applied: {said}.", tuple(left))
+            said = f"Nothing was applied: {self.unattended()}. {self.run_next()}"
+            return Ending(CHANGES, said, tuple(left))
         self.approved |= {str(decision.get("digest")) for decision in decisions}
+        self.approve_by_flag(
+            [
+                planned
+                for planned in planned_changes(shown)
+                if all(self.covers(decision) for decision in planned.decisions)
+            ]
+        )
         return None
+
+    def approve_by_flag(self, steps: Sequence[Planned]) -> None:
+        """Show what `--approve-destroys` lets through of the steps' destroys, none of which a
+        person was asked about, and keep them for the run's record."""
+        flagged = [
+            planned
+            for planned in steps
+            if any(self.by_flag_covers(decision) for decision in planned.decisions)
+        ]
+        if not flagged:
+            return
+        self.by_flag |= {
+            str(decision.get("digest"))
+            for planned in flagged
+            for decision in planned.decisions
+            if self.by_flag_covers(decision)
+        }
+        self.show_destroys(flagged)
+        self.screen.blank()
+        self.screen.note(APPROVED_BY_FLAG, "bold yellow")
 
     def opening_error(self) -> Ending | None:
         """How the apply ends when the opening plan has errors, naming the first."""
@@ -405,8 +478,15 @@ class Applying:
         )
 
     def declined(self, shown: list[Planned]) -> Ending:
-        left = [self.left_of(item) for item in shown]
-        return Ending(CHANGES, "Nothing was applied: the changes weren't approved.", tuple(left))
+        left = tuple(self.left_of(item) for item in shown)
+        if self.interrupted:
+            said = f"Nothing was applied: interrupted at the question. {self.asked_again()}"
+            return Ending(CHANGES, said, left, {"reason": INTERRUPTED})
+        return Ending(CHANGES, "Nothing was applied: the changes weren't approved.", left)
+
+    def asked_again(self) -> str:
+        """The sentence naming the command to run next after an interrupted question."""
+        return f"Run `{self.command}` to be asked again."
 
     # The walk ---------------------------------------------------------------------------
 
@@ -431,27 +511,13 @@ class Applying:
             reason = {"reason": stop.detail["reason"]} if stop.detail.get("reason") else {}
             stopped = Ending(ERROR, stop.message, detail=reason)
         except KeyboardInterrupt:
-            stopped = Ending(ERROR, "Interrupted.", detail={"reason": "interrupted"})
+            stopped = Ending(ERROR, "Interrupted.", detail={"reason": INTERRUPTED})
         ending = self.completed() if stopped is None else stopped
-        line = self.stopped_line(ending)
-        if self.stopped is not None and line is not None:
-            self.stopped(f"Stopped: {line}")
+        if self.interrupted:
+            # Whatever the question it interrupted, the run's record says why it stopped, and
+            # nothing more is started.
+            ending.detail["reason"] = INTERRUPTED
         return self.ended(ending)
-
-    def stopped_line(self, ending: Ending) -> str | None:
-        """How a walk that began stopped, as the line under the change names it: a step that
-        failed, a check not passed, a step not approved, or interrupted; None once it finished, or
-        when a step waits on running work."""
-        if ending.status == NO_CHANGES or self.waiting:
-            return None
-        if ending.detail.get("reason") == "interrupted":
-            return "interrupted"
-        for error in ending.detail.get("errors") or []:
-            return f"{self.name(error['entry'])} failed"
-        for item in ending.left:
-            if item.entry is not None and item.kind in (CHANGE, CHECK):
-                return f"{self.name(item.entry)} {'not approved' if item.kind == CHANGE else 'not passed'}"
-        return None
 
     def turns(self) -> Ending | None:
         """Each step's turn; how the apply ends when one of them ends it."""
@@ -597,10 +663,15 @@ class Applying:
 
     def retry(self) -> str | None:
         """At a terminal without `--auto-approve`, ask whether to run the check just shown again,
-        once its work is done, or stop the apply: `r` or `q`; None without a person to ask."""
+        once its work is done, or stop the apply: `r` or `q`; None without a person to ask.
+        Ctrl-C at the question is a `q` that marks the apply interrupted."""
         if not self.screen.interactive or self.auto:
             return None
-        return self.screen.choose(RETRY, becomes={"r": RETRYING})
+        try:
+            return self.screen.choose(RETRY, becomes={"r": RETRYING})
+        except KeyboardInterrupt:
+            self.interrupted = True
+            return "q"
 
     def deploy(self, node: Node) -> Ending | None:
         """Plan the step again when its turn needs it, ask when its change isn't approved, then
@@ -626,6 +697,7 @@ class Applying:
         if stopped is not None:
             self.show_planned(node, block, planned)
             return stopped
+        self.record_by_flag(node, planned)
         return self.apply(node, block, planned)
 
     def plan_again(self, node: Node, block: Block) -> Planned:
@@ -665,6 +737,17 @@ class Applying:
             return None
         covers = self.covers_in_turn if again else self.covers
         if all(covers(item) for item in unapproved):
+            flagged = [item for item in unapproved if self.by_flag_covers(item)]
+            if flagged:
+                self.screen.blank()
+                self.screen.note(
+                    f"{named(node)} destroys or revokes something, which --approve-destroys "
+                    "approves.",
+                    "bold yellow",
+                )
+                self.show_change(planned)
+                self.show_destroys([planned])
+                self.by_flag |= {str(item.get("digest")) for item in flagged}
             self.allow(decisions)
             return None
         # Under the default settings, only a destroy planned in a step's turn asks again.
@@ -676,11 +759,20 @@ class Applying:
         else:
             said = f"{named(node)}'s change isn't approved"
         self.screen.blank()
-        self.screen.note(f"{said}, so it asks again." if destroying else f"{said}.", "bold yellow")
+        then = "so it asks again" if self.screen.interactive else "so the apply stops here"
+        self.screen.note(f"{said}, {then}." if destroying else f"{said}.", "bold yellow")
         if self.screen.interactive:
             if self.ask([planned], IN_TURN, show=True):
                 self.allow(decisions)
                 return None
+            if self.interrupted:
+                return Ending(
+                    CHANGES,
+                    f"{said}, and its question was interrupted; the steps before it were "
+                    f"applied. {self.asked_again()}",
+                    (Left(node.id, CHANGE, "its question was interrupted"),),
+                    {"reason": INTERRUPTED},
+                )
             summary = "it wasn't approved"
             return Ending(
                 CHANGES,
@@ -688,10 +780,29 @@ class Applying:
                 (Left(node.id, CHANGE, summary),),
             )
         left = (Left(node.id, CHANGE, planned.summary or "has changes"),)
-        unattended = (
-            "which needs a person at a terminal" if destroying else f"and {self.unattended()}"
+        if destroying and self.destroys_approved:
+            said = f"{named(node)} destroys something it doesn't name"
+        return Ending(CHANGES, f"{said}; the steps before it were applied. {self.run_next()}", left)
+
+    def record_by_flag(self, node: Node, planned: Planned) -> None:
+        """Add the destroys `--approve-destroys` let through of a step to the run's record,
+        saved before the step applies, so a run cut off while it applies still names them."""
+        flagged = [item for item in planned.decisions if str(item.get("digest")) in self.by_flag]
+        if not flagged:
+            return
+
+        def added(kind: str) -> int:
+            return sum(int((item.get("counts") or {}).get(kind) or 0) for item in flagged)
+
+        self.record.data.setdefault(APPROVED_DESTROYS, []).append(
+            {
+                "step": node.id,
+                "destroyed": sorted(str(name) for item in flagged for name in item["destroyed"]),
+                "replace": added("replace"),
+                "destroy": added("destroy"),
+            }
         )
-        return Ending(CHANGES, f"{said}, {unattended}.", left)
+        self.record.save()
 
     def allow(self, decisions: Sequence[dict]) -> None:
         self.approved |= {str(item.get("digest")) for item in decisions}
@@ -701,6 +812,9 @@ class Applying:
 
         A component that still stops at a decision ends the apply in error.
         """
+        if self.before_applying is not None:
+            self.before_applying()
+            self.before_applying = None
         block.outcome = "applying"
         ended = self.run_saved(block, node)
         if ended.status == DECIDING:
@@ -758,7 +872,6 @@ class Applying:
         if ended.status == ERROR:
             return self.error(node, ended.message, ended.sign_in)
         if ended.status == WAITING:
-            self.waiting = True
             return Ending(
                 CHANGES,
                 f"{named(node)} waits on running work: {ended.message}",
@@ -813,7 +926,8 @@ class Applying:
         # The checks that hold no step back, which nothing else names.
         past = [step for step in stopping if not self.graph.dependents(step)]
         if not stopping and not deferred and not self.held:
-            self.finish()
+            if self.finish is not None:
+                self.finish()
             return Ending(NO_CHANGES, "Applied." if self.applied else "No changes.")
         left = [
             Left(step, CHECK, "; ".join(self.latest[step].found) or "didn't pass")
@@ -852,7 +966,7 @@ class Applying:
         changes how the apply ended."""
         found: list[dict] = []
         try:
-            found = self.still_outstanding(interrupted=ending.detail.get("reason") == "interrupted")
+            found = self.still_outstanding(interrupted=ending.detail.get("reason") == INTERRUPTED)
         except Stop as stop:
             ending.detail["adoption_unread"] = stop.message
         except KeyboardInterrupt:

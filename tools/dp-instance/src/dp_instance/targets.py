@@ -1,52 +1,52 @@
-"""Which release an instance is on, and whether it may take a target, from its records.
+"""Which release an instance's `main` is on, from its records, and whether it may take a target.
 
 Each Component Repository records the template commit it holds and the Platform Version its
-upgrade named. On `stable`, the instance runs the newest published release whose manifest names
-the recorded commit of every repository it lists. So a repository a release leaves unchanged
-still counts as on that release, and a hand-edited version never counts. A recorded version is
-checked against its manifest, and then only later manifests are read; otherwise every published
-manifest is matched.
+upgrade named. `main` is on the newest published release whose manifest names the recorded
+commit of every repository. A recorded version is checked against its manifest, and then only
+later manifests are read; otherwise every published manifest is matched. So a repository a
+release leaves unchanged still counts as on that release, and a hand-edited version never counts.
 
-A repository on `canary` runs a candidate's unpublished commits, and takes the candidate's
-release once it is published. Versions compare whole, so 2026.3.1 is newer than 2026.3.
-
-A release at an older contract number is one this dp-instance upgrades from and never targets:
-`prepare --to` moves the instance off it, and every command that would run its code refuses,
-naming the newest published dp-instance that runs it (`older`). A release whose oldest
-dp-instance is newer than this one is refused too, naming that version (`refuse_below`).
+A record no published release holds, on the development instance, is matched against the
+manifests the shared state stores (`on_main`): a candidate's, or a release's with templates at
+their sources' commits. Records that match no stored manifest whole are composed from one, or
+from a published release, with each other template at a commit a stored source named. Records
+each held by a published release but by no one release are an upgrade merged in part, and match
+nothing: that is never composed. Versions compare whole, so 2026.3.1 is newer than 2026.3.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import installed
-from . import record as records
-from .instance import Instance, SourceRecord
+from .instance import SourceRecord
 from .manifest import (
+    VERSION,
     Manifest,
     Releases,
+    Repository,
     family,
     minimum_of,
     parse,
     published,
     read_file,
     reader,
+    sourced,
+    sources_said,
     version_key,
 )
 from .outcome import Stop, failed
+from .shared import Stored
 
-# The stop reasons for a release this dp-instance upgrades from, and for one that needs a newer
-# dp-instance.
-OLDER_RELEASE = "older-release"
+# The stop reason for a release that needs a newer dp-instance.
 BELOW_MINIMUM = "below-minimum"
 
 
-def matches(document: dict, recorded: dict[str, SourceRecord]) -> bool:
+def matches(document: dict, recorded: Mapping[str, SourceRecord]) -> bool:
     """Whether the manifest lists at least one mapped repository, and each it lists records its
     commit."""
     sources = document.get("sources")
@@ -61,7 +61,7 @@ def matches(document: dict, recorded: dict[str, SourceRecord]) -> bool:
     return True
 
 
-def _holds(releases: Releases, version: str, recorded: dict[str, SourceRecord]) -> bool:
+def _holds(releases: Releases, version: str, recorded: Mapping[str, SourceRecord]) -> bool:
     """Whether a published version's manifest names the recorded commit of each repository it lists.
 
     The raw JSON is matched, as with every published manifest; a tag that moved stops.
@@ -73,7 +73,7 @@ def _holds(releases: Releases, version: str, recorded: dict[str, SourceRecord]) 
     return isinstance(document, dict) and matches(document, recorded)
 
 
-def release_of(recorded: dict[str, SourceRecord], releases: Releases) -> str | None:
+def release_of(recorded: Mapping[str, SourceRecord], releases: Releases) -> str | None:
     """The newest published release whose manifest names the recorded commit of every repository
     it lists, or None.
 
@@ -102,76 +102,48 @@ UNNUMBERED = "a candidate"
 
 @dataclass(frozen=True)
 class Release:
-    """A release as every command names it: its Platform Version and, for a candidate, which."""
+    """A release as every command names it: its Platform Version and, for a candidate, which, or
+    the sources taken on it."""
 
     version: str
     # A candidate's number, or empty for one nothing names; None once published.
     candidate: str | None = None
+    # The sources taken on the release, as their manifest's origin names them.
+    sources: str = ""
 
 
-def listed(items: Sequence[str]) -> str:
-    """Items as a sentence lists them: `40`, `40 and 42`, `40, 41 and 42`."""
-    return " and ".join([", ".join(items[:-1]), items[-1]] if len(items) > 1 else items)
+def _order(release: Release) -> tuple:
+    """Where a release sorts: by version, its candidates by number, then its sources, then the
+    release itself."""
+    if release.candidate is None:
+        return version_key(release.version), 2, 0, ""
+    if release.candidate:
+        return version_key(release.version), 0, int(release.candidate), ""
+    return version_key(release.version), 1, 0, release.sources
+
+
+def _words(release: Release) -> str:
+    """A release without `Platform`: `2026.9.0`, `2026.9.0, candidate 40`, `2026.9.0, a
+    candidate` or `2026.9.0, data-platform-infrastructure at 1a2b3c4`."""
+    if release.candidate is None:
+        return release.version
+    which = f"candidate {release.candidate}" if release.candidate else release.sources or UNNUMBERED
+    return f"{release.version}, {which}"
+
+
+# What joins where an instance stands to where an upgrade takes it.
+UPGRADING = ", upgrading to "
 
 
 def named(*found: Release) -> str:
-    """Releases as every command names them: `Platform 2026.9.0`, for a candidate `Platform 2026.9.0,
-    candidate 40`, and for two of one version `Platform 2026.9.0, candidate 40 and 42`."""
-    said = []
-    for version in sorted({item.version for item in found}, key=version_key):
-        candidates = {item.candidate for item in found if item.version == version}
-        numbers = sorted((item for item in candidates if item), key=int)
-        words = [f"candidate {numbers[0]}", *numbers[1:]] if numbers else []
-        words += [UNNUMBERED] if "" in candidates else []
-        said += [f"{version}, {listed(words)}"] if words else []
-        said += [version] if None in candidates else []
-    return f"Platform {listed(said)}"
-
-
-@dataclass(frozen=True)
-class Current:
-    """What the instance's records say it runs: the published release, or, on candidate
-    commits, the canary repositories and the candidate's version, when one is known."""
-
-    version: str | None
-    canary: tuple[str, ...]
-    candidate: str | None = None
-    # The records it was read from, and the Candidate Manifest whose sources they name.
-    recorded: dict[str, SourceRecord] = field(default_factory=dict, compare=False)
-    manifest: Manifest | None = field(default=None, compare=False)
-
-    @property
-    def release(self) -> Release | None:
-        """The release, when one is known."""
-        if self.version:
-            return Release(self.version)
-        if self.manifest is not None:
-            return release_named(self.manifest)
-        return Release(self.candidate, "") if self.candidate else None
-
-
-def saved_candidates(instance: Instance) -> list[Manifest]:
-    """The manifests this workstation's completed runs ran, newest first (`saved`)."""
-    return saved(instance.state)
-
-
-def saved(state: Path) -> list[Manifest]:
-    """The manifests the completed runs in a `.dp-instance/` ran, newest first, each named by
-    where its run took it from, so a candidate keeps its file's name.
-
-    A run that was refused, failed or replaced never counts, even when the records match its
-    manifest, as they would one that names a repository only just set up.
-    """
-    found = []
-    for run in records.records(state):
-        if run.status == "complete" and run.manifest_path.is_file():
-            try:
-                text = run.manifest_path.read_text(encoding="utf-8")
-                origin = run.data.get("manifest_origin") or str(run.manifest_path)
-                found.append(parse(text, str(origin)))
-            except (OSError, Stop):
-                continue
-    return found
+    """Releases as every command names them: `Platform 2026.9.0`, for a candidate `Platform
+    2026.9.0, candidate 40`, and for components at more than one, the oldest as where the instance
+    stands and the newest as where it is going, `Platform 2026.8.0, upgrading to 2026.9.0`."""
+    ordered = sorted(set(found), key=_order)
+    said = _words(ordered[0])
+    if len(ordered) > 1:
+        said += f"{UPGRADING}{_words(ordered[-1])}"
+    return f"Platform {said}"
 
 
 def candidate_number(manifest: Manifest) -> str | None:
@@ -180,17 +152,12 @@ def candidate_number(manifest: Manifest) -> str | None:
     return number.group(1) if number else None
 
 
-def candidate_name(manifest: Manifest) -> str | None:
-    """A candidate's manifest file's name, `candidate-22.json`, which the change keeps so every
-    workstation names the candidate; None when it has no number."""
-    number = candidate_number(manifest)
-    return f"candidate-{number}.json" if number else None
-
-
 def release_named(manifest: Manifest) -> Release:
     """The release a manifest names."""
     if published(manifest.origin):
         return Release(manifest.platform_version)
+    if sourced(manifest.origin):
+        return Release(manifest.platform_version, "", manifest.origin)
     return Release(manifest.platform_version, candidate_number(manifest) or "")
 
 
@@ -200,140 +167,199 @@ def title(manifest: Manifest) -> str:
 
 
 def label(manifest: Manifest) -> str:
-    """A release as a run's folder names it: `2026.9.0`, or for a candidate
-    `2026.9.0-candidate-22`."""
+    """A release as a run's folder names it: `2026.9.0`, for a candidate
+    `2026.9.0-candidate-22`, or with sources taken on it `2026.9.0-source`."""
     if published(manifest.origin):
         return manifest.platform_version
+    if sourced(manifest.origin):
+        return f"{manifest.platform_version}-source"
     number = candidate_number(manifest)
     return f"{manifest.platform_version}-candidate" + (f"-{number}" if number else "")
 
 
-def candidate(
-    instance: Instance, recorded: dict[str, SourceRecord], given: tuple[Manifest, ...] = ()
-) -> Manifest | None:
-    """The newest manifest this workstation's completed runs ran, or else of ``given``, whose
-    sources the records name."""
-    return next(
-        (
-            found
-            for found in (*saved_candidates(instance), *given)
-            if matches({"sources": found.sources}, recorded)
-        ),
-        None,
-    )
+# The manifest `main` is on -----------------------------------------------------------------
 
 
-def candidate_version(
-    instance: Instance,
-    releases: Releases,
-    recorded: dict[str, SourceRecord],
-    found: Manifest | None,
-    *,
-    verified: bool = False,
-) -> str | None:
-    """The Platform Version of the candidate the records hold, or None if nothing names one.
+def _first(manifest: Manifest) -> tuple:
+    """Where a candidate sorts: by its Platform Version, then its number, one without a number
+    after those with one."""
+    number = candidate_number(manifest)
+    return version_key(manifest.platform_version), number is None, int(number or 0)
 
-    ``found``, the Candidate Manifest whose sources are the recorded commits, names it. Otherwise
-    it is the newest version the canary records name: once published, only if its manifest names
-    their commits; unpublished, unless ``verified`` asks for a checked version or a run here ran
-    a manifest of it that names other commits.
-    """
-    if found is not None:
-        return found.platform_version
-    named = [
-        item.platform_version
-        for item in recorded.values()
-        if item.channel != "stable" and item.platform_version
+
+def _newest(recorded: Mapping[str, SourceRecord]) -> str | None:
+    """The newest Platform Version the records name, or None when they name none."""
+    named = [item.platform_version for item in recorded.values() if item.platform_version]
+    return max(named, key=version_key) if named else None
+
+
+def _bases(
+    releases: Releases, entries: Sequence[Stored], version: str | None
+) -> list[tuple[Manifest, Stored | None]]:
+    """What a manifest `main` is on may be composed from, each with its stored entry, None for a
+    published release. With ``version``, the newest Platform Version the records name, only
+    manifests of it, each published release first; otherwise each stored candidate, newest first,
+    then each published release this dp-instance reads, newest first. A stored manifest built
+    from sources is a source's, never a base."""
+    stored = [
+        (entry.manifest, entry)
+        for entry in reversed(entries)
+        if not entry.refs and not sourced(entry.manifest.origin)
     ]
-    if not named:
-        return None
-    newest = max(named, key=version_key)
-    if newest in releases.published():
-        return newest if _holds(releases, newest, recorded) else None
-    if verified or any(item.platform_version == newest for item in saved_candidates(instance)):
-        return None
-    return newest
+    released: list[tuple[Manifest, Stored | None]] = []
+    for name in reversed(releases.published()):
+        if releases.unread(name) is not None or version not in (None, name):
+            continue
+        try:
+            released.append((releases.manifest(name), None))
+        except Stop:
+            continue
+    if version is None:
+        return [*stored, *released]
+    return [*released, *(item for item in stored if item[0].platform_version == version)]
 
 
-def standing(
-    instance: Instance,
+def _named(entries: Sequence[Stored]) -> dict[tuple[str, str], Stored]:
+    """Each template and commit a stored source names, by its refs or its name, with the newest
+    entry that names it: an entry names every source its target carried."""
+    return {
+        (template, entry.manifest.sources[template]): entry
+        for entry in entries
+        for template in (*entry.refs, *sourced(entry.manifest.origin))
+        if template in entry.manifest.sources
+    }
+
+
+@dataclass(frozen=True)
+class Resolved:
+    """The manifest `main` is on, the release or candidate it is built on, None when that isn't
+    stored, and each stored entry it is read from, which the shared state keeps while `main` is
+    on it."""
+
+    manifest: Manifest
+    base: Manifest | None
+    through: tuple[Stored, ...]
+
+
+def _composed(
     releases: Releases,
-    recorded: dict[str, SourceRecord],
-    *,
-    given: tuple[Manifest, ...] = (),
-    verified: bool = False,
-) -> Current:
-    """Where the records say the instance stands: the published release, when every record is
-    on `stable`, or else the candidate's version."""
-    canary = tuple(sorted(key for key, value in recorded.items() if value.channel != "stable"))
-    if not canary:
-        return Current(release_of(recorded, releases) if recorded else None, (), recorded=recorded)
-    found = candidate(instance, recorded, given)
-    return Current(
-        None,
-        canary,
-        candidate_version(instance, releases, recorded, found, verified=verified),
-        recorded=recorded,
-        manifest=found,
-    )
+    commits: Mapping[str, str],
+    entries: Sequence[Stored],
+    version: str | None,
+) -> Resolved | None:
+    """The first base whose every template that differs from ``commits`` a stored source names at
+    that commit, with those templates at their commits. None when no base passes."""
+    named = _named(entries)
+    for base, stored in _bases(releases, entries, version):
+        differing = [
+            template for template, commit in commits.items() if base.sources.get(template) != commit
+        ]
+        if not all((template, commits[template]) in named for template in differing):
+            continue
+        joined = [
+            repository
+            for template in differing
+            if base.repository(template) is None
+            and (repository := named[(template, commits[template])].manifest.repository(template))
+            is not None
+        ]
+        built = with_sources(base, {key: commits[key] for key in differing}, differing, joined)
+        through = [named[(template, commits[template])] for template in differing]
+        if stored is not None:
+            through.append(stored)
+        return Resolved(built, base, tuple({id(item): item for item in through}.values()))
+    return None
 
 
-def mixed(recorded: dict[str, SourceRecord]) -> str:
+def resolve(
+    releases: Releases,
+    recorded: Mapping[str, SourceRecord],
+    stored: Callable[[], list[Stored]],
+) -> Resolved | None:
+    """The manifest `main` is on, from its records: the published release that holds every
+    recorded commit, or a stored manifest whose sources are the records, or one composed from a
+    base and stored sources (`_composed`). None when nothing matches, as when an upgrade is merged
+    in part.
+
+    ``stored`` reads the shared state's manifests, and is called only when a recorded commit is
+    in no published release, which on a client's instance it never is.
+    """
+    if not recorded:
+        return None
+    version = release_of(recorded, releases)
+    if version is not None and not leaves_out(releases.document(version).get("sources"), recorded):
+        found = releases.manifest(version)
+        return Resolved(found, found, ())
+    commits = {template: item.commit for template, item in recorded.items()}
+    if all(releases.released(template, commit) for template, commit in commits.items()):
+        # A release that leaves a mapped template out is said by the apply that refuses it.
+        if version is None:
+            return None
+        found = releases.manifest(version)
+        return Resolved(found, found, ())
+    entries = stored()
+    newest = _newest(recorded)
+    composed = _composed(releases, commits, entries, newest)
+    exact = [entry for entry in entries if entry.manifest.sources == commits]
+    if exact:
+        entry = min(exact, key=lambda item: _first(item.manifest))
+        if not entry.refs and not sourced(entry.manifest.origin):
+            return Resolved(entry.manifest, entry.manifest, (entry,))
+        # A source's base is the release it was taken on, never a manifest built from sources.
+        return Resolved(entry.manifest, composed.base if composed else None, (entry,))
+    return composed
+
+
+def on_main(
+    releases: Releases,
+    recorded: Mapping[str, SourceRecord],
+    stored: Callable[[], list[Stored]],
+) -> Manifest | None:
+    """The manifest `main` is on (`resolve`)."""
+    found = resolve(releases, recorded, stored)
+    return found.manifest if found is not None else None
+
+
+def leaves_out(sources: object, recorded: Mapping[str, SourceRecord]) -> bool:
+    """Whether a manifest's sources leave out a repository the records are of."""
+    return not isinstance(sources, dict) or not recorded.keys() <= sources.keys()
+
+
+def mixed(recorded: Mapping[str, SourceRecord]) -> str:
     """Each repository's record, for a stop that names them."""
     return "; ".join(f"{key} records {value.describe()}" for key, value in sorted(recorded.items()))
 
 
-def manifest_of(
-    instance: Instance,
-    releases: Releases,
-    recorded: dict[str, SourceRecord],
-    *,
-    given: tuple[Manifest, ...] = (),
-) -> Manifest:
-    """The manifest of the release the records hold, which a walk runs in its order.
-
-    That is the published release every repository records, or else a Candidate Manifest from
-    this workstation's runs or ``given`` whose sources they name. Records that match neither
-    stop, naming each repository's.
-    """
-    version = release_of(recorded, releases) if recorded else None
-    if version is not None:
-        return releases.manifest(version)
-    found = candidate(instance, recorded, given)
-    if found is not None:
-        return found
-    raise Stop(
+def part_merged(recorded: Mapping[str, SourceRecord]) -> Stop:
+    """The stop for records that match no one release, as an upgrade merged in part leaves."""
+    return Stop(
         "failed",
-        "The repositories' records match no published release and no candidate this workstation "
-        f"ran: {mixed(recorded)}. Nothing has changed. `dp-instance prepare --candidate <file>`, with the "
-        "file of the candidate main is on, names it here. A change may be partly merged: `dp-instance "
-        "status` shows it. `dp-instance prepare --update-open` opens an upgrade's missing pull "
-        "request.",
+        f"main's records match no one release: {mixed(recorded)}. A Platform Upgrade may be merged "
+        "in part: merge its remaining pull requests (`dp-instance status` lists them), or run its "
+        "`dp-instance prepare … --open-prs` again. Nothing has changed.",
         reason="mixed",
     )
 
 
-def candidate_said(manifest: Manifest) -> str:
-    """The sentence naming the dp-instance a candidate at an older contract number names; empty
-    when it names none."""
-    if manifest.older_tool is None:
-        return ""
-    return f" Its dp-instance runs it: install it with `{manifest.older_tool}`."
+def manifest_of(
+    releases: Releases,
+    recorded: Mapping[str, SourceRecord],
+    stored: Callable[[], list[Stored]],
+) -> Manifest:
+    """The manifest `main` is on, which a walk runs in its order; records that match none stop."""
+    found = on_main(releases, recorded, stored)
+    if found is None:
+        raise part_merged(recorded)
+    return found
 
 
 def upgrade_said(releases: Releases, version: str) -> str:
     """The sentence naming how to take a published release: with the dp-instance its release
-    names first when this one can't read its manifest, or is older than its minimum, and with
-    the newest that runs it for one this dp-instance upgrades from."""
-    upgrade = f"`dp-instance prepare --to {version}`"
+    names first when this one can't read its manifest, or is older than its minimum."""
+    upgrade = f"`dp-instance prepare --to {version} --open-prs`"
     document = releases.document(version)
     if releases.unread(version) or installed.below(minimum_of(document)):
         return f" Run `{reader(document, f'platform-release/{version}')}`, then {upgrade}."
-    if releases.older(version):
-        runner = releases.runner(version)
-        if runner is None:
-            return f" With the dp-instance that runs it, run {upgrade}."
-        return f" Run `dp-instance self update --to {runner}`, then {upgrade}."
     return f" Run {upgrade}."
 
 
@@ -347,86 +373,17 @@ def next_release(releases: Releases, version: str) -> str | None:
     return newer if newer is not None and version_key(newer) > version_key(version) else None
 
 
-def upgrades(releases: Releases, found: Current) -> tuple[list[tuple[str, str]], list[str]]:
-    """The published releases an instance may upgrade to, as `check_next_stop` allows them.
+def check_next_stop(start: str, releases: Releases, target: Manifest) -> None:
+    """Refuse a target that skips a Platform Version or goes back from ``start``, the Platform
+    Version `main` is on.
 
-    The latest of the next Platform Version and the newest fix of its own come first, each
-    labelled, then any other, newest first. A candidate may take its own release once published.
-    A release this dp-instance upgrades from is never one: the newest dp-instance that runs it
-    takes it.
+    Every Platform Version is a required stop: an instance moves only to a release of its own
+    family or of the next.
     """
-    start = found.version or found.candidate
-    if start is None:
-        return [], []
-    own = family(start)
-    later = [item for item in releases.families() if item > own]
-    allowed = [
-        version
-        for version in releases.published()
-        if (family(version) == own or (later and family(version) == later[0]))
-        and (
-            version_key(version) > version_key(start)
-            or (found.version is None and version_key(version) == version_key(start))
-        )
-        and not releases.older(version)
-    ]
-    first: list[tuple[str, str]] = []
-    following = releases.latest_of(later[0]) if later else None
-    if following is not None and following in allowed:
-        first.append((following, "latest next Platform Version"))
-    newest = releases.latest_of(own)
-    if newest is not None and newest in allowed:
-        first.append((newest, "newest fix"))
-    named = {version for version, _ in first}
-    return first, [version for version in reversed(allowed) if version not in named]
-
-
-def current_version(found: Current, releases: Releases) -> str:
-    """The Platform Version the records hold, as `status --json` gives it."""
-    if found.version:
-        return found.version
-    if not found.canary:
-        return "no published release"
-    if found.candidate is None:
-        return "unknown: the commits match no candidate this workstation upgraded to"
-    state = "candidate" if found.candidate in releases.published() else "candidate, not published"
-    return f"{found.candidate} ({state})"
-
-
-def check_next_stop(found: Current, releases: Releases, target: Manifest) -> None:
-    """Refuse a target that skips a Platform Version, goes back, or is the release already run.
-
-    Every Platform Version is a required stop: an instance moves only to a newer release of its
-    own family or of the next; on candidate commits, also to their own release once published.
-    On candidate commits, its own version is the one they are a checked candidate of.
-    """
-    start = found.version or found.candidate
-    if found.version is None and not found.canary:
-        raise failed(
-            "This instance's recorded template commits match no published release, so dp-instance "
-            f"can't tell whether it may take Platform {target.platform_version}."
-        )
-    if start is None:
-        # No manifest names these candidate commits, so the newest version their records name is
-        # the only guard against going back.
-        named = [item.platform_version for item in found.recorded.values() if item.platform_version]
-        if not named:
-            raise failed(
-                "This instance's canary candidate commits name no Platform Version, so dp-instance can't "
-                f"tell whether Platform {target.platform_version} would take it back."
-            )
-        newest = max(named, key=version_key)
-        if version_key(target.platform_version) < version_key(newest):
-            raise failed(
-                f"This instance runs canary candidate commits of Platform {newest} or later; it can't go "
-                f"back to {target.platform_version}."
-            )
-        return
-    runs = f"Platform {start}" if found.version else f"canary candidate commits of Platform {start}"
-    if found.version is not None and target.platform_version == start:
-        raise failed(f"This instance runs {runs} already; nothing to prepare.")
     if version_key(target.platform_version) < version_key(start):
-        raise failed(f"This instance runs {runs}; it can't go back to {target.platform_version}.")
+        raise failed(
+            f"This instance runs Platform {start}; it can't go back to {target.platform_version}."
+        )
     # A candidate's Platform Version may not be published yet.
     families = sorted({*releases.families(), family(start), family(target.platform_version)})
     distance = families.index(family(target.platform_version)) - families.index(family(start))
@@ -435,53 +392,10 @@ def check_next_stop(found: Current, releases: Releases, target: Manifest) -> Non
         # A family between the start's and the target's is a published one.
         assert stop is not None
         raise failed(
-            f"This instance runs {runs}. Every Platform Version is a required stop, "
+            f"This instance runs Platform {start}. Every Platform Version is a required stop, "
             f"so it upgrades to {stop} before {target.platform_version}."
             + upgrade_said(releases, stop)
         )
-
-
-def _release(manifest: Manifest) -> str:
-    return (
-        f"{'' if published(manifest.origin) else 'candidate '}Platform {manifest.platform_version}"
-    )
-
-
-def older(manifest: Manifest, releases: Releases) -> Stop:
-    """The refusal of a command that would run code at an older contract number.
-
-    The release is the one `main` records. The refusal names the newest published dp-instance
-    that runs it and the upgrade to the next required stop; on a candidate, the next candidate
-    and the candidate's own dp-instance.
-    """
-    if not published(manifest.origin):
-        return Stop(
-            "failed",
-            f"{_release(manifest)}, which main records, speaks contract number "
-            f"{manifest.interface}: this dp-instance upgrades it and doesn't run it; nothing has "
-            "changed. Prepare the next candidate with `dp-instance prepare --candidate <file>`."
-            + candidate_said(manifest),
-            reason=OLDER_RELEASE,
-        )
-    runner = releases.runner(manifest.platform_version)
-    upcoming = next_release(releases, manifest.platform_version)
-    upgrade = f"`dp-instance prepare --to {upcoming}`" if upcoming is not None else None
-    if runner and upgrade:
-        said = f" Run `dp-instance self update --to {runner}`, or upgrade with {upgrade}."
-    else:
-        said = f" Upgrade with {upgrade}." if upgrade else ""
-    return Stop(
-        "failed",
-        f"{installed.shown(installed.version())} doesn't run Platform {manifest.platform_version}."
-        f"{said} Nothing has changed.",
-        reason=OLDER_RELEASE,
-    )
-
-
-def refuse_older(manifest: Manifest, releases: Releases) -> None:
-    """Refuse to run the code of a release this dp-instance upgrades from."""
-    if manifest.older:
-        raise older(manifest, releases)
 
 
 def refuse_below(manifest: Manifest) -> None:
@@ -494,42 +408,77 @@ def needs(version: str, minimum: str | None) -> Stop:
     """The refusal of a release whose oldest dp-instance is newer than this one."""
     return Stop(
         "failed",
-        f"Platform {version} needs dp-instance {minimum}. Run `dp-instance self update --to "
-        f"{minimum}`, then this command again. Nothing has changed.",
+        f"Platform {version} needs dp-instance {minimum} or later; this is "
+        f"{installed.version()}. Run `dp-instance self update --to {version}`. Nothing has changed.",
         reason=BELOW_MINIMUM,
     )
 
 
-def target(releases: Releases, version: str | None, file: str | None) -> tuple[Manifest, str]:
-    """A prepared upgrade's target and its channel: a published Platform Version on `stable`, or
-    a Candidate Manifest on `canary`.
+def with_sources(
+    base: Manifest,
+    sources: Mapping[str, str],
+    named: Collection[str],
+    joined: Sequence[Repository] = (),
+) -> Manifest:
+    """``base`` with each template of ``sources`` at that commit, named by the templates of
+    ``named``, each at its commit. Each repository of ``joined``, a template ``base`` doesn't
+    name, goes last in the order: a plan stops on an output that isn't published earlier."""
+    document = json.loads(base.text)
+    document["sources"] = {**base.sources, **sources}
+    for repository in joined:
+        entry = [{"key": item.key, "command": item.command} for item in repository.components]
+        document["order"].append({"repository": repository.key, "components": entry})
+    text = json.dumps(document, indent=2) + "\n"
+    said = {
+        template: document["sources"][template]
+        for template in named
+        if template in document["sources"]
+    }
+    return parse(text, sources_said(said) if said else base.origin)
 
-    A release at an older contract number, such as a fix release of an older Platform Version,
-    is refused before anything of it is fetched, naming the newest dp-instance that runs it.
-    """
-    if file is not None:
-        found, channel = read_file(Path(file)), "canary"
-    else:
-        # A target names a version or a file. Its minimum is read before the rest, so a release
-        # this dp-instance can't parse still names the dp-instance that runs it.
-        assert version is not None
-        document = releases.document(version)
-        if installed.below(minimum_of(document)):
-            raise needs(version, minimum_of(document))
-        found, channel = releases.manifest(version), "stable"
-    option = f"--candidate {file}" if file is not None else f"--to {version}"
-    if found.older:
-        runner = releases.runner(found.platform_version) if channel == "stable" else None
-        if runner:
-            with_it = f" Run `dp-instance self update --to {runner}`, then"
-        elif found.older_tool:
-            with_it = f"{candidate_said(found)} With it, run"
-        else:
-            with_it = " With the dp-instance that runs it, run"
-        raise Stop(
-            "failed",
-            f"{_release(found)} speaks contract number {found.interface}: this dp-instance upgrades from it "
-            f"and doesn't prepare it; nothing has changed.{with_it} `dp-instance prepare {option}`.",
-            reason=OLDER_RELEASE,
+
+def stored_as(releases: Releases, target: Manifest) -> Manifest:
+    """``target`` as the shared state stores it: a published release carrying templates it
+    doesn't name is named by them, so it reads back as one composed from that release does."""
+    if not published(target.origin):
+        return target
+    named = releases.manifest(target.platform_version).sources
+    carried = {key: commit for key, commit in target.sources.items() if key not in named}
+    return parse(target.text, sources_said(carried)) if carried else target
+
+
+def check_sources(on: Manifest, templates: Collection[str]) -> None:
+    """Refuse sources of ``templates`` the release `main` is on, ``on``, doesn't include."""
+    unnamed = sorted(template for template in templates if template not in on.sources)
+    if unnamed:
+        raise failed(
+            f"{title(on)}, which main is on, doesn't include {', '.join(unnamed)}, which "
+            "--source names; nothing has changed."
         )
-    return found, channel
+
+
+def on_sources(
+    on: Manifest, sources: Mapping[str, str], joining: Repository | None = None
+) -> Manifest:
+    """The release `main` is on, ``on``, with each template of ``sources`` at its source's
+    commit; the sources `main` is on already stay in its name, each at the commit ``on`` holds.
+    ``joining`` is the entry of a template ``on`` doesn't name, whose source is among them."""
+    joined = [joining] if joining is not None else []
+    return with_sources(on, sources, {*sourced(on.origin), *sources}, joined)
+
+
+def is_version(to: str) -> bool:
+    """Whether a `--to` names a Platform Version, not a manifest file."""
+    return VERSION.fullmatch(to) is not None and not Path(to).is_file()
+
+
+def target(releases: Releases, to: str) -> tuple[Manifest, str]:
+    """A target and its channel: a published Platform Version on `stable`, or a Release Manifest
+    file on `canary`. A published release's oldest dp-instance is read before the rest, so one
+    this dp-instance can't parse still names the dp-instance that runs it."""
+    if not is_version(to):
+        return read_file(Path(to)), "canary"
+    document = releases.document(to)
+    if installed.below(minimum_of(document)):
+        raise needs(to, minimum_of(document))
+    return releases.manifest(to), "stable"

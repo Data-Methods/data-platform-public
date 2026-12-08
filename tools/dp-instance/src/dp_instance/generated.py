@@ -1,8 +1,8 @@
-"""The commits `prepare` writes for an upgrade, told from yours on a branch that holds them.
+"""The commits `prepare` writes for an upgrade, told from any other on dp-instance's own branch.
 
 Each names, in a trailer, the template commit it was generated from and the patch it was
-committed with. A commit whose patch is no longer that one was amended or squashed into, and is
-yours.
+committed with. A commit whose patch is no longer that one was amended or squashed into, and
+isn't dp-instance's.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import gitops
-from .instance import SourceRecord
 
 TRAILER = "Dp-Instance-Generated"
 # A trailer's paragraph, anywhere in the message, since a squash keeps the messages of the commits
@@ -52,22 +51,3 @@ def read(path: Path, commits: list[str]) -> dict[str, Generated]:
         )
         for commit, found in named.items()
     }
-
-
-def yours(path: Path, commits: list[str], main: str, head: str) -> list[str]:
-    """``commits`` of ``head`` without those generated and as they were written.
-
-    One generated from the template the branch already started on, as when you brought it back
-    after its upgrade merged, counts as any other.
-    """
-    found = read(path, commits)
-    if not found:
-        return commits
-    base = gitops.git("merge-base", main, head, cwd=path, check=False).stdout.strip()
-    source = SourceRecord.read(path, base) if base else None
-    recorded = source.commit if source is not None else None
-    return [
-        commit
-        for commit in commits
-        if commit not in found or not found[commit].unchanged or recorded in found[commit].templates
-    ]

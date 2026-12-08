@@ -116,6 +116,9 @@ class Planning:
         self._at_step: int | None = None
         # The steps being planned, which the live line names.
         self._running: dict[str, Node] = {}
+        # Every component's declaration, once read: finding a step by its name alone reads them
+        # before an apply's graph does.
+        self._declared: dict[tuple[str, str], declaration.Declaration] | None = None
 
     def relative(self, path: Path) -> str:
         return self.session.relative(path)
@@ -163,6 +166,8 @@ class Planning:
         ``only`` reads a single component's. A declaration that refuses ends the command, and so
         does one for a component other than the one the manifest names.
         """
+        if self._declared is not None:
+            return {key: found for key, found in self._declared.items() if only in (None, key)}
         jobs = [
             (repository.key, component)
             for repository in self.repositories
@@ -189,7 +194,10 @@ class Planning:
             built([self.cli(repository, component.command) for repository, component in jobs])
             return components.each(read, jobs, READS_AT_ONCE)
 
-        return dict(self.screen.run_live(block, work))
+        found = dict(self.screen.run_live(block, work))
+        if only is None:
+            self._declared = found
+        return found
 
     def graph(self, declarations: dict[tuple[str, str], declaration.Declaration]) -> Graph:
         """The platform's graph, with the outputs the instance's Component Outputs hold now."""
@@ -208,12 +216,31 @@ class Planning:
                 block, applied.attempt, self.instance, self.manifest, self.copies, self.log
             )
         found = self._outputs.taken()
-        applied.refuse_unlisted(found, self.release, self.listed)
+        for note in applied.unlisted_notes(found, self.release, self.listed):
+            self.screen.note(note, "orange1")
         return applied.published(found)
 
     def node(self, name: str) -> Node:
-        """The step named `repository/component/step`, reading only its component's declaration."""
+        """The step named `repository/component/step`, reading only its component's declaration,
+        or by its name alone when exactly one step of the instance has it, reading every one."""
         parts = name.split("/")
+        if len(parts) != 3:
+            matched = [
+                node
+                for node in order(self.repositories, self.declarations())
+                if node.step.name == name
+            ]
+            if len(matched) == 1:
+                return matched[0]
+            if not matched:
+                raise no_step(name)
+            raise Stop(
+                "failed",
+                f"Several steps are named {name}: {', '.join(node.id for node in matched)}. Name "
+                "one as repository/component/step.",
+                reason=USAGE,
+                steps=[node.id for node in matched],
+            )
         holding = [
             (repository, component)
             for repository in self.repositories
@@ -226,11 +253,7 @@ class Planning:
             found = next((node for node in nodes if node.id == name), None)
             if found is not None:
                 return found
-        raise Stop(
-            "failed",
-            f"No step is named {name}. Name one as repository/component/step.",
-            reason=USAGE,
-        )
+        raise no_step(name)
 
     # The pass ---------------------------------------------------------------------------
 
@@ -448,6 +471,13 @@ class Planning:
         """The plan as a pull request's description holds it."""
         lines = [line.plain for line in self.report_lines(found, posted=True)]
         return "\n".join(lines).strip("\n")
+
+
+def no_step(name: str) -> Stop:
+    """The usage error for a name that is no step's `repository/component/step`."""
+    return Stop(
+        "failed", f"No step is named {name}. Name one as repository/component/step.", reason=USAGE
+    )
 
 
 def discard_saved(folder: Path) -> None:
@@ -696,9 +726,10 @@ class Ending:
     detail: dict = field(default_factory=dict)
 
 
-def planned_ending(found: Sequence[Planned], log: str) -> Ending:
+def planned_ending(found: Sequence[Planned], log: str, of: str = "") -> Ending:
     """How a plan ends: in error naming each step in error and ``log``, the run's log; with
-    changes naming what it leaves; or with no changes."""
+    changes naming what it leaves; or with no changes, in the steps ``of`` one component when
+    it planned no other's."""
     errors = [item for item in found if item.status == ERROR]
     if errors:
         command = next((item.sign_in for item in errors if item.sign_in), None)
@@ -711,7 +742,7 @@ def planned_ending(found: Sequence[Planned], log: str) -> Ending:
     left = tuple(outstanding for item in found if (outstanding := item.left()) is not None)
     if left:
         return Ending(CHANGES, left_said(found), left)
-    said = [f"No changes in {counted(len(found), 'step', 'steps')}", *checks_said(found)]
+    said = [f"No changes in {counted(len(found), 'step', 'steps')}{of}", *checks_said(found)]
     return Ending(NO_CHANGES, f"{'; '.join(said)}.")
 
 

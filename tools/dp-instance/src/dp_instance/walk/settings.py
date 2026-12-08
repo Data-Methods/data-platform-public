@@ -1,6 +1,7 @@
 """The walk's two settings, which `plan`, `apply` and the initial deployment share.
 
-A destroy or replacement always asks a person, whatever they say.
+A destroy or replacement asks a person whatever they say, unless `--approve-destroys` lets through
+each one its plan names.
 """
 
 # Whether the opening yes covers a plan made in a deferred step's turn: it does unless the plan

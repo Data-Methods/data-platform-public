@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import gitops
 from .components import Cli, Log
-from .instance import COMPONENTS, Instance, check_aggregate
+from .instance import Instance, check_aggregate
 from .manifest import Manifest
 from .outcome import Stop, failed
 
@@ -114,23 +114,13 @@ def registered(found: dict) -> set[str]:
     }
 
 
-def refuse_unlisted(found: dict, release: Manifest, listed: Collection[str]) -> None:
-    """Stop while a deployed component is one `config/infrastructure/components.json` leaves out,
-    since no walk would plan, apply or migrate it.
-    """
-    missing = unlisted(found, release, listed)
-    if not missing:
-        return
-    names = ", ".join(missing)
-    entries = "its entry" if len(missing) == 1 else "their entries"
-    raise Stop(
-        "failed",
-        f"The instance's Component Outputs hold {names}, which {COMPONENTS} doesn't list, so nothing "
-        f"would plan or apply {'it' if len(missing) == 1 else 'them'}: add {entries} there, which is "
-        "also the way back when a change took an entry out; nothing has changed.",
-        reason="unlisted",
-        unlisted=missing,
-    )
+def unlisted_notes(found: dict, release: Manifest, listed: Collection[str]) -> list[str]:
+    """A note for each deployed component `config/infrastructure/components.json` leaves out,
+    which no walk plans, applies or migrates."""
+    return [
+        f"{key} is deployed but components.json doesn't list it; nothing manages it."
+        for key in unlisted(found, release, listed)
+    ]
 
 
 def problems(found: dict, included: set[str]) -> list[str]:

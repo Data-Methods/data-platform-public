@@ -84,11 +84,6 @@ class WorkstationConfig:
             data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("configuration must be a JSON object")
-            if type(data.get("schema_version")) is int and data["schema_version"] == 1:
-                raise ValueError(
-                    "schema_version 1 is an earlier format: rename infra_admin_group_object_id to "
-                    f"login_group_object_id and set schema_version to {SCHEMA_VERSION}"
-                )
             return cls(**data)
         except (OSError, ValueError, TypeError) as exc:
             raise CommandError(f"Invalid workstation configuration {path}: {exc}") from exc

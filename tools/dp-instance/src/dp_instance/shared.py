@@ -1,56 +1,117 @@
 """The instance's shared state: the `platform-runs` container in its Terraform state account.
 
 `initial-deployment apply` creates the container. dp-instance alone writes it; Terraform never
-manages it. Only what every workstation needs is here, each document written while its command
-holds the run lock. A run's full record stays on the workstation that walks it, in
-`.dp-instance/runs/<run>/`.
+manages it. Only what every workstation needs is here. A run's record stays on the workstation
+that ran it, in `.dp-instance/runs/<run>/`.
 
     lock                      the run lock: a blob lease, and while it's held, who holds it
-    change.json               the instance's open change, which `prepare` recorded, if it has one
-    runs/<run>/               a run record's `run.json` and `log.txt`, uploaded once as each
-                              command that keeps it ends, and read by nothing
+    manifest.json             each manifest no published release holds that `main` may be on: a
+                              candidate's, or a release's with templates at their sources'
+                              commits, with the ref each source was named by; `prepare
+                              --open-prs` adds one as it opens its pull requests, and `component
+                              init --source` one as a template joins
+    behind.json               each component an `apply --component` left behind an output that
+                              changed, or may have, if any, until its next apply or a whole one
     runs/<run>/unlocked.json  who cleared the run lock the run held, and when
+    change.json               the open change dp-instance 8.0.0 recorded, read until its pull
+                              requests merge or close, then removed
 
-The container's metadata names the Platform Instance, as Component Outputs' does, so another
-instance's container is refused. Files that earlier dp-instance versions left here are left
-alone, except those an apply deletes (`forget_retired`).
+The lock and `behind.json` are written only while the command holds the run lock. Any command
+writes `manifest.json`, each write holding only while the record is as it read it. The
+container's metadata names the Platform Instance, as Component Outputs' does, so another
+instance's container is refused. Other files that earlier dp-instance versions left here are left
+alone.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import blobs, processes
-from .blobs import BlobError
+from .blobs import BlobError, Response
 from .instance import Instance
+from .manifest import VERSION, Manifest, family, parse, sourced
 from .outcome import Stop, failed
-from .record import Record, now
 
 if TYPE_CHECKING:
     from .lock import RunLock
 
 CONTAINER = "platform-runs"
 LOCK = "lock"
-CHANGE = "change.json"
-# What earlier dp-instance versions kept for a stopped apply, which an apply deletes: the
-# documents, and the folder of handoff documents.
-RETIRED = ("unfinished.json", "step-hashes.json", "handoff-pages.json")
-RETIRED_FOLDER = "handoffs/"
-RUNS = "runs/"
+MANIFEST = "manifest.json"
+BEHIND = "behind.json"
 UNLOCKED = "unlocked.json"
+EARLIER_CHANGE = "change.json"
 SCHEMA_VERSION = 1
-# The open change's schema written, and the schemas read; schema 1 also held a preview, which
-# nothing reads.
-CHANGE_SCHEMA = 2
-CHANGE_SCHEMAS = (1, 2)
+# The schema of `manifest.json`, which lists manifests, and how many it keeps.
+MANIFESTS_SCHEMA = 2
+KEPT = 50
+# How many times a write of `manifest.json` is tried while others write it.
+WRITE_TRIES = 5
 ACCOUNT = re.compile(
     r"/subscriptions/([0-9a-fA-F-]{36})/resourceGroups/([^/]+)"
     r"/providers/Microsoft\.Storage/storageAccounts/([a-z0-9]{3,24})"
 )
 JSON = "application/json"
+
+
+@dataclass(frozen=True)
+class Stored:
+    """A stored manifest: its name, as commands name it, the manifest, and the ref each template
+    `--source` named was taken from."""
+
+    name: str
+    manifest: Manifest
+    refs: dict[str, str]
+
+
+def _entries(found: Response | None) -> list[dict]:
+    """The entries of `manifest.json` as read, each `{"name", "manifest", "refs"?}`; none when
+    there is none or it doesn't read."""
+    try:
+        document = json.loads(found.body) if found is not None else None
+    except ValueError:
+        return []
+    if not isinstance(document, dict):
+        return []
+    if document.get("schema_version") == SCHEMA_VERSION:
+        name = document.get("name")
+        entries = [
+            {
+                "name": name if isinstance(name, str) else MANIFEST,
+                "manifest": document.get("manifest"),
+            }
+        ]
+    elif document.get("schema_version") == MANIFESTS_SCHEMA:
+        entries = document.get("manifests") or []
+    else:
+        return []
+    return [
+        item
+        for item in entries
+        if isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+        and isinstance(item.get("manifest"), str)
+        and isinstance(item.get("refs") or {}, dict)
+    ]
+
+
+def _sources_of(entry: dict) -> tuple[str, dict] | None:
+    """A stored entry's Platform Version and sources, read raw; None when they don't read."""
+    try:
+        document = json.loads(entry["manifest"])
+    except ValueError:
+        return None
+    version = document.get("platform_version") if isinstance(document, dict) else None
+    sources = document.get("sources") if isinstance(document, dict) else None
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        return None
+    return (version, sources) if isinstance(sources, dict) else None
 
 
 @dataclass(frozen=True)
@@ -123,7 +184,7 @@ def location(instance: Instance) -> Location:
 
 class Shared:
     """The instance's shared state. ``lock`` is the run lock while this command holds it: only
-    then is a document written."""
+    then is `behind.json` written."""
 
     def __init__(self, found: Location, container: blobs.Container):
         self.location = found
@@ -230,50 +291,166 @@ class Shared:
         except BlobError as error:
             raise self.unavailable(error, "create") from None
 
-    # The open change ---------------------------------------------------------------------
+    # The change dp-instance 8.0.0 recorded ------------------------------------------------
 
-    def change(self) -> dict | None:
-        """The instance's open change, as `prepare` last recorded it; None when there is none."""
+    def earlier_change(self) -> dict | None:
+        """The open change dp-instance 8.0.0 recorded; None when there is none, or it doesn't
+        read as one."""
         try:
-            found = self.container.get(CHANGE)
+            found = self.container.get(EARLIER_CHANGE)
+        except BlobError as error:
+            raise self.unavailable(error, "read") from None
+        try:
+            document = json.loads(found.body) if found is not None else None
+        except ValueError:
+            return None
+        change = document.get("change") if isinstance(document, dict) else None
+        return change if isinstance(change, dict) else None
+
+    def drop_earlier_change(self) -> None:
+        """Remove the change dp-instance 8.0.0 recorded once it has ended. Any command that finds
+        it ended may, lock or none: removing it twice changes nothing."""
+        try:
+            self.container.delete(EARLIER_CHANGE)
+        except BlobError as error:
+            raise self.unavailable(error, "write") from None
+
+    # The manifests no published release holds ----------------------------------------------
+
+    def manifests(self) -> list[Stored]:
+        """Each stored manifest, oldest first; none when there are none or they can't be read,
+        which never stops a command. A record at schema 1 is one manifest, with no refs."""
+        try:
+            found = self.container.get(MANIFEST)
+        except BlobError:
+            return []
+        stored = []
+        for entry in _entries(found):
+            try:
+                manifest = parse(entry["manifest"], entry["name"])
+            except Stop:
+                continue
+            stored.append(Stored(entry["name"], manifest, dict(entry.get("refs") or {})))
+        return stored
+
+    def add_manifest(
+        self,
+        manifest: Manifest,
+        refs: Mapping[str, str] | None,
+        start_family: tuple[int, int],
+        keep: Collection[Stored],
+    ) -> None:
+        """Store a manifest no published release holds, which `main` is on once its pull requests
+        merge, with the ref each sourced template was named by. It drops each entry of an older
+        family than ``start_family`` and the one with the same sources, then the oldest past the
+        newest `KEPT`, but never one of ``keep``, the entries `main` is read from now. Two writers
+        at once each keep the other's entry: a write holds only while the record is as read, and
+        is tried again when it isn't."""
+        name = manifest.origin if sourced(manifest.origin) else Path(manifest.origin).name
+        entry = {"name": name, "manifest": manifest.text, **({"refs": dict(refs)} if refs else {})}
+        held_now = {(item.name, item.manifest.text) for item in keep}
+
+        def kept(entries: list[dict]) -> list[dict] | None:
+            listed = [
+                item
+                for item in entries
+                if (item["name"], item["manifest"]) in held_now
+                or (
+                    (found := _sources_of(item)) is not None
+                    and family(found[0]) >= start_family
+                    and found[1] != manifest.sources
+                )
+            ]
+            listed.append(entry)
+            excess = len(listed) - KEPT
+            pruned = []
+            for item in listed:
+                if (
+                    excess > 0
+                    and item is not entry
+                    and (item["name"], item["manifest"]) not in held_now
+                ):
+                    excess -= 1
+                    continue
+                pruned.append(item)
+            return pruned
+
+        self._rewrite(kept)
+
+    def remove_manifest(self, name: str) -> None:
+        """Remove each stored manifest of ``name``, as a join that failed does."""
+
+        def kept(entries: list[dict]) -> list[dict] | None:
+            held = [item for item in entries if item["name"] != name]
+            return held if len(held) < len(entries) else None
+
+        self._rewrite(kept)
+
+    def _rewrite(self, change: Callable[[list[dict]], list[dict] | None]) -> None:
+        """Write the stored manifests as ``change`` makes them from those read, only while the
+        record is as read; nothing when it gives None."""
+        for _ in range(WRITE_TRIES):
+            try:
+                found = self.container.get(MANIFEST)
+            except BlobError as error:
+                raise self.unavailable(error, "read") from None
+            entries = change(_entries(found))
+            if entries is None:
+                return
+            document = {"schema_version": MANIFESTS_SCHEMA, "manifests": entries}
+            body = (json.dumps(document, indent=2) + "\n").encode()
+            try:
+                self.container.put(
+                    MANIFEST,
+                    body,
+                    JSON,
+                    etag=found.header("etag") if found is not None else None,
+                    new=found is None,
+                )
+                return
+            except BlobError as error:
+                if error.status not in (409, 412):
+                    raise self.unavailable(error, "write") from None
+        raise failed(
+            f"Couldn't write {MANIFEST} in {self.where}: it changed on each of {WRITE_TRIES} tries."
+        )
+
+    # The components behind an output that changed ----------------------------------------
+
+    def behind(self) -> dict[str, list[str]]:
+        """Each component an `apply --component` left behind, with the outputs it reads that
+        changed, each as `<component>/<name>`; none when nothing is recorded, or the record
+        doesn't read."""
+        try:
+            found = self.container.get(BEHIND)
         except BlobError as error:
             raise self.unavailable(error, "read") from None
         try:
             document = json.loads(found.body) if found is not None else {}
         except ValueError:
-            raise failed(f"{CHANGE} in {self.where} isn't a change dp-instance reads.") from None
-        change = document.get("change") if isinstance(document, dict) else None
-        if isinstance(document, dict) and document.get("schema_version", 1) not in CHANGE_SCHEMAS:
-            raise Stop(
-                "failed",
-                f"{CHANGE} in {self.where} is at a schema this dp-instance doesn't read. Run "
-                "`dp-instance self update`.",
-            )
-        return change if isinstance(change, dict) else None
+            return {}
+        behind = document.get("behind") if isinstance(document, dict) else None
+        if not isinstance(behind, dict) or document.get("schema_version") != SCHEMA_VERSION:
+            return {}
+        return {
+            key: [str(name) for name in names]
+            for key, names in behind.items()
+            if isinstance(names, list)
+        }
 
-    def record_change(self, change: dict | None) -> None:
-        """Record the instance's open change, or that it has none, while this command holds the run
-        lock."""
-        body = json.dumps({"schema_version": CHANGE_SCHEMA, "change": change}, indent=2) + "\n"
+    def record_behind(self, behind: dict[str, list[str]]) -> None:
+        """Record the components behind an output that changed, or with none remove the record,
+        while this command holds the run lock."""
+        document = {"schema_version": SCHEMA_VERSION, "behind": behind}
         try:
             self._checked()
-            self.container.put(CHANGE, body.encode(), JSON)
+            if behind:
+                body = json.dumps(document, indent=2) + "\n"
+                self.container.put(BEHIND, body.encode(), JSON)
+            else:
+                self.container.delete(BEHIND)
         except BlobError as error:
             raise self.unavailable(error, "write") from None
-
-    # What earlier versions kept ----------------------------------------------------------
-
-    def forget_retired(self) -> None:
-        """Delete what earlier dp-instance versions kept for a stopped apply; nothing reads it."""
-        try:
-            names = [*RETIRED, *self.container.names(RETIRED_FOLDER)]
-            self._checked()
-            for name in names:
-                self.container.delete(name)
-        except BlobError as error:
-            raise self.unavailable(error, "write") from None
-
-    # A run's record ----------------------------------------------------------------------
 
     def _checked(self) -> None:
         """Before each write, get a token and then check that the run lock is still held.
@@ -285,30 +462,9 @@ class Shared:
         assert self.lock is not None
         self.lock.check()
 
-    def keep(self, record: Record) -> None:
-        """Upload a run's `run.json` and `log.txt` as its command ends; nothing reads them back.
-
-        This is best effort: an upload that fails is noted in the run's log on this workstation,
-        and changes nothing else.
-        """
-        prefix = f"{RUNS}{record.id}/"
-        try:
-            log = record.log_path.read_bytes() if record.log_path.is_file() else b""
-            self.container.put(f"{prefix}log.txt", log, "text/plain; charset=utf-8", timeout=120)
-            self.container.put(f"{prefix}run.json", (record.folder / "run.json").read_bytes(), JSON)
-        except (BlobError, Stop, OSError) as error:
-            said = error.describe() if isinstance(error, BlobError) else str(error)
-            try:
-                with record.log_path.open("a", encoding="utf-8") as stream:
-                    stream.write(
-                        f"== {now()} the run's log and record weren't uploaded to {self.where}: {said}\n"
-                    )
-            except OSError:
-                pass
-
     def note_unlock(self, run: str, note: dict) -> None:
         """Add who cleared the run lock to the run's record, `runs/<run>/unlocked.json`."""
-        name = f"{RUNS}{run}/{UNLOCKED}"
+        name = f"runs/{run}/{UNLOCKED}"
         try:
             found = self.container.get(name)
             notes = json.loads(found.body).get("unlocks", []) if found is not None else []

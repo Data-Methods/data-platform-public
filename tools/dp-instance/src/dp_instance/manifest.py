@@ -5,22 +5,18 @@ Each is `platform-releases/<Platform Version>.json` in `data-platform-public`, t
 so Git's own TLS and proxy settings apply. Release tags never move, so a fetched manifest is
 kept, and a tag that moved stops every command.
 
-A manifest names the contract number its components speak, `interface`, and, from Platform
-2026.9.0, the oldest dp-instance that runs it, `dp_instance.minimum`. One at a newer schema, or at
-a contract number this dp-instance doesn't read, stops whatever reads it and names a dp-instance
-that can. A release at an older contract number (`OLDER`) is one this dp-instance upgrades from
-but never runs: only its `sources` and `order` are read. Schema version 2 names no `interface`
-and means contract number 1.
-
-Each published dp-instance states the contract number it runs in its `contract.json`, read at its
-tag (`Releases.runner`); a version published before 8.0.0 has none and runs no release here.
+A manifest names the contract number its components speak, `interface`, and the dp-instance that
+runs it, `dp_instance`. One at a newer schema, or at a contract number this dp-instance doesn't
+read, stops whatever reads it and names how to install a dp-instance that can. A release below
+Platform 2026.9.0, whose manifest is at an older schema, is one this dp-instance neither runs nor
+upgrades: reading it stops, naming the dp-instance that upgrades it (`below`).
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -30,29 +26,33 @@ from .outcome import UNREAD, Stop, failed
 RELEASES_URL = "https://github.com/Data-Methods/data-platform-public.git"
 TAG_PREFIX = "refs/tags/platform-release/"
 TOOL_TAG_PREFIX = "refs/tags/dp-instance/"
-# Where a published dp-instance states the contract number it runs, at its tag.
-CONTRACT = "tools/dp-instance/src/dp_instance/contract.json"
-# The manifest schemas this dp-instance reads.
-SCHEMAS = (2, 3)
-# Contract numbers of the releases this dp-instance upgrades from; INTERFACES adds the one it runs.
-OLDER: tuple[int, ...] = tuple(declaration.CONTRACT["upgrades_from"])
-INTERFACES = (*OLDER, declaration.INTERFACE)
-VERSION = re.compile(r"^(\d{4})\.(\d+)(?:\.(\d+))?$")
+# The manifest schema this dp-instance reads.
+SCHEMA = 3
+# The dp-instance that upgrades an instance on a release below Platform 2026.9.0, and the release
+# it upgrades to.
+BELOW_TOOL, BELOW_STOP = "8.0.0", "2026.9.0"
+# The stop reason for a release below Platform 2026.9.0.
+BELOW = "older-platform"
+VERSION = re.compile(r"^(\d{4})\.(\d+)\.(\d+)$")
 TEMPLATE_KEY = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 COMPONENT_KEY = re.compile(r"^[a-z][a-z0-9_-]*$")
 COMMAND = re.compile(r"^[a-z][a-z0-9-]*$")
+# A GitHub repository as a manifest's `dp_instance` names it: `OWNER/NAME`.
+REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# One source in the origin of a manifest built from sources: a template and its short commit.
+SOURCE = re.compile(r"([a-z][a-z0-9]*(?:-[a-z0-9]+)*) at [0-9a-f]{7}")
 
 
 def version_key(version: str) -> tuple[int, int, int]:
     match = VERSION.fullmatch(version)
     if match is None:
-        raise ValueError(f"{version} isn't a Platform Version (YYYY.N or YYYY.N.P).")
+        raise ValueError(f"{version} isn't a Platform Version (YYYY.N.P).")
     year, number, fix = match.groups()
-    return int(year), int(number), int(fix or 0)
+    return int(year), int(number), int(fix)
 
 
 def family(version: str) -> tuple[int, int]:
-    """The family a Platform Version shares with its fix releases, such as 2026.3 and 2026.3.1."""
+    """The family a Platform Version shares with its fix releases, such as 2026.9.0 and 2026.9.1."""
     return version_key(version)[:2]
 
 
@@ -65,11 +65,6 @@ def install_spec(revision: str, *, development: bool = False) -> str:
     return f"git+https://github.com/Data-Methods/{repository}@{revision}#subdirectory=tools/dp-instance"
 
 
-def install_command(revision: str, *, development: bool = False) -> str:
-    """The command that installs dp-instance at a revision."""
-    return f'uv tool install --reinstall "{install_spec(revision, development=development)}"'
-
-
 def tool_tag(version: str) -> str:
     """The tag of a published dp-instance version."""
     return f"dp-instance/{version}"
@@ -80,14 +75,27 @@ def published(origin: str) -> bool:
     return origin.startswith(TAG_PREFIX.removeprefix("refs/tags/"))
 
 
+def sources_said(sources: Mapping[str, str]) -> str:
+    """Sources as the origin of the manifest built from them names them, sorted by template:
+    `data-platform-infrastructure at 1a2b3c4`, several joined with ` and `."""
+    return " and ".join(
+        f"{template} at {commit[:7]}" for template, commit in sorted(sources.items())
+    )
+
+
+def sourced(origin: str) -> tuple[str, ...]:
+    """The templates whose sources a manifest's origin names, as `sources_said` writes them; none
+    for a manifest that came from a release tag or a candidate file."""
+    found = [SOURCE.fullmatch(part) for part in origin.split(" and ")]
+    return tuple(match.group(1) for match in found if match) if all(found) else ()
+
+
 def reader(document: dict, origin: str) -> str:
-    """The command that installs a dp-instance able to read a manifest this one can't: its
-    candidate's, or the oldest its release names."""
-    commit = commit_of(document, origin)
-    if commit is not None:
-        return install_command(commit, development=True)
-    minimum = minimum_of(document)
-    return f"dp-instance self update --to {minimum}" if minimum else "dp-instance self update"
+    """The command that installs the dp-instance a manifest this one can't read names: by its
+    Platform Version for a published release, else by its file."""
+    if published(origin):
+        return f"dp-instance self update --to {document.get('platform_version')}"
+    return f"dp-instance self update --to {origin}"
 
 
 def minimum_of(document: dict) -> str | None:
@@ -125,18 +133,11 @@ class Manifest:
     interface: int = declaration.INTERFACE
     # The oldest dp-instance that runs its release, as a published release names it.
     minimum: str | None = None
-    # For a candidate at an older contract number, the command that installs its dp-instance.
-    older_tool: str | None = None
 
     @property
     def change(self) -> str:
         """The name of an upgrade to this release, used for its branch and pull requests."""
         return f"Platform {self.platform_version}"
-
-    @property
-    def older(self) -> bool:
-        """Whether its release is one this dp-instance upgrades from and doesn't run."""
-        return self.interface in OLDER
 
     def repository(self, key: str) -> Repository | None:
         return next((item for item in self.order if item.key == key), None)
@@ -158,6 +159,19 @@ class Manifest:
         return replace(self, order=order)
 
 
+def listed_component(item: object) -> Component | None:
+    """A component as a manifest lists it, a Release Manifest in its order or a template's own in
+    its `components`: its key and its command. None for anything else."""
+    if not isinstance(item, dict):
+        return None
+    key, command = item.get("key"), item.get("command")
+    if not isinstance(key, str) or COMPONENT_KEY.fullmatch(key) is None:
+        return None
+    if not isinstance(command, str) or COMMAND.fullmatch(command) is None:
+        return None
+    return Component(key, command)
+
+
 def _require(condition: bool, origin: str, message: str) -> None:
     if not condition:
         raise failed(f"The manifest {origin} is invalid: {message}.")
@@ -172,24 +186,79 @@ def commit_of(document: dict, origin: str) -> str | None:
     return found if isinstance(found, str) and gitops.COMMIT.fullmatch(found) else None
 
 
+@dataclass(frozen=True)
+class Tool:
+    """The dp-instance a manifest names: what uv installs, and its version when the manifest
+    says it, which for a published release's `minimum` is the oldest that runs it."""
+
+    spec: str
+    version: str | None
+    minimum: bool = False
+
+
+def dp_instance_entry(text: str, origin: str) -> Tool | None:
+    """The dp-instance a manifest's raw JSON names, read before its schema is checked, so a
+    manifest this dp-instance can't read still names the one that can; None when it names none."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    named = document.get("dp_instance")
+    if isinstance(named, dict):
+        repo, commit, version = named.get("repo"), named.get("commit"), named.get("version")
+        if (
+            isinstance(repo, str)
+            and REPO.fullmatch(repo)
+            and isinstance(commit, str)
+            and gitops.COMMIT.fullmatch(commit)
+            and isinstance(version, str)
+            and installed.VERSION.fullmatch(version)
+        ):
+            spec = f"git+https://github.com/{repo}@{commit}#subdirectory=tools/dp-instance"
+            return Tool(spec, version)
+        minimum = minimum_of(document)
+        if minimum is not None:
+            return Tool(install_spec(tool_tag(minimum)), minimum, minimum=True)
+    commit = commit_of(document, origin)
+    return Tool(install_spec(commit, development=True), None) if commit is not None else None
+
+
 def speaks(document: dict) -> object:
-    """The contract number a manifest's components speak; schema version 2 names none, meaning 1."""
-    return 1 if document.get("schema_version") == 2 else document.get("interface")
+    """The contract number a manifest's components speak."""
+    return document.get("interface")
 
 
 def unread(document: dict) -> str | None:
     """Why this dp-instance can't read a manifest that a newer one may, or None if it can."""
     schema, interface = document.get("schema_version"), speaks(document)
-    if isinstance(schema, int) and schema > max(SCHEMAS):
+    if isinstance(schema, int) and schema > SCHEMA:
         return f"is at schema version {schema}"
     if (
-        schema in SCHEMAS
+        schema == SCHEMA
         and type(interface) is int
         and interface > 0
-        and interface not in INTERFACES
+        and interface != declaration.INTERFACE
     ):
         return f"speaks contract number {interface}"
     return None
+
+
+def below(document: dict) -> Stop | None:
+    """The stop for a manifest at an older schema, a release below Platform 2026.9.0, which this
+    dp-instance neither runs nor upgrades; None for any other."""
+    schema = document.get("schema_version")
+    if type(schema) is not int or not 0 < schema < SCHEMA:
+        return None
+    return Stop(
+        "failed",
+        f"This instance runs Platform {document.get('platform_version')}, which this dp-instance "
+        f"doesn't upgrade. Install dp-instance {BELOW_TOOL}, `uv tool install --reinstall "
+        f'"{install_spec(tool_tag(BELOW_TOOL))}"`, then run `dp-instance prepare --to '
+        f"{BELOW_STOP}`. Nothing has changed.",
+        reason=BELOW,
+    )
 
 
 def parse(text: str, origin: str) -> Manifest:
@@ -207,7 +276,10 @@ def parse(text: str, origin: str) -> Manifest:
             f"dp-instance that reads it: `{reader(document, origin)}`.",
             reason=UNREAD,
         )
-    _require(document.get("schema_version") in SCHEMAS, origin, "schema_version must be 2 or 3")
+    stop = below(document)
+    if stop is not None:
+        raise stop
+    _require(document.get("schema_version") == SCHEMA, origin, f"schema_version must be {SCHEMA}")
     interface = speaks(document)
     if type(interface) is not int or interface <= 0:
         raise failed(
@@ -218,7 +290,7 @@ def parse(text: str, origin: str) -> Manifest:
     _require(
         isinstance(version, str) and VERSION.fullmatch(version) is not None,
         origin,
-        "platform_version must be YYYY.N or YYYY.N.P",
+        "platform_version must be YYYY.N.P",
     )
     _require(
         commit_of(document, origin) is not None
@@ -249,22 +321,16 @@ def parse(text: str, origin: str) -> Manifest:
             origin,
             f"{key} must list its components",
         )
-        parsed = []
-        for component in components:
-            _require(
-                isinstance(component, dict)
-                and isinstance(component.get("key"), str)
-                and COMPONENT_KEY.fullmatch(component["key"]) is not None
-                and isinstance(component.get("command"), str)
-                and COMMAND.fullmatch(component["command"]) is not None,
-                origin,
-                f"{key}'s components must each have a key and a command",
-            )
-            parsed.append(Component(component["key"], component["command"]))
+        found = [listed_component(component) for component in components]
+        parsed = tuple(component for component in found if component is not None)
+        _require(
+            len(parsed) == len(found),
+            origin,
+            f"{key}'s components must each have a key and a command",
+        )
         keys = [component.key for component in parsed]
         _require(len(set(keys)) == len(keys), origin, f"{key} lists a component twice")
-        # An older release's `after_merge` is left unread.
-        repositories.append(Repository(key, tuple(parsed)))
+        repositories.append(Repository(key, parsed))
     keys = [item.key for item in repositories]
     _require(len(set(keys)) == len(keys), origin, "order lists a repository twice")
     # Keys must be unique across repositories: other components name outputs `<component>/<name>`.
@@ -275,12 +341,9 @@ def parse(text: str, origin: str) -> Manifest:
         "order lists a component in two repositories",
     )
     _require(set(keys) == set(sources), origin, "order and sources must name the same templates")
-    commit = commit_of(document, origin)
-    older = install_command(commit, development=True) if commit and interface in OLDER else None
-    minimum = minimum_of(document) if published(origin) else None
-    return Manifest(
-        version, dict(sources), tuple(repositories), text, origin, interface, minimum, older
-    )
+    # A manifest built from sources keeps the oldest dp-instance of the release it was built on.
+    minimum = minimum_of(document) if published(origin) or sourced(origin) else None
+    return Manifest(version, dict(sources), tuple(repositories), text, origin, interface, minimum)
 
 
 def read_file(path: Path) -> Manifest:
@@ -432,57 +495,6 @@ class Releases:
         except ValueError:
             return None
         return unread(document) if isinstance(document, dict) else None
-
-    def older(self, version: str) -> bool:
-        """Whether a published release is one this dp-instance upgrades from, so never prepares."""
-        try:
-            document = json.loads(self.text(version))
-        except ValueError:
-            return False
-        return isinstance(document, dict) and speaks(document) in OLDER
-
-    def runner(self, version: str) -> str | None:
-        """The newest published dp-instance that runs a published release: its `contract.json`,
-        at its tag, runs the release's contract number, and it isn't older than the release's
-        minimum. None when none does."""
-        document = self.document(version)
-        interface, minimum = speaks(document), minimum_of(document)
-        tools = [
-            tool for tool in self.tools() if minimum is None or installed.at_least(tool, minimum)
-        ]
-        self._fetch_tools(tools)
-        for tool in reversed(tools):
-            stated = gitops.git(
-                *self._named, "show", f"{TOOL_TAG_PREFIX}{tool}:{CONTRACT}", check=False
-            )
-            try:
-                runs = json.loads(stated.stdout).get("runs") if stated.ok else None
-            except (ValueError, AttributeError):
-                runs = None
-            if type(runs) is int and runs == interface:
-                return tool
-        return None
-
-    def _fetch_tools(self, tools: list[str]) -> None:
-        """Fetch each published dp-instance's tag not fetched yet, in one shallow fetch."""
-        self._ready()
-        missing = [
-            tool
-            for tool in tools
-            if not gitops.git(
-                *self._named,
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                f"{TOOL_TAG_PREFIX}{tool}^{{commit}}",
-                check=False,
-            ).ok
-        ]
-        if missing:
-            refspecs = [f"{TOOL_TAG_PREFIX}{tool}:{TOOL_TAG_PREFIX}{tool}" for tool in missing]
-            gitops.remote_git(
-                *self._named, "fetch", "--quiet", "--depth=1", "--no-tags", RELEASES_URL, *refspecs
-            )
 
     def released(self, template: str, commit: str) -> bool:
         """Whether a published manifest names ``commit`` as a Template Release of ``template``."""

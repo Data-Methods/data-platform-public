@@ -55,13 +55,14 @@ from .instance import (
     stored_path,
     unmapped_infrastructure,
 )
+from .manifest import Manifest, family, parse, published
 from .outcome import NO_CHANGES, Result, Stop, failed, naming
 from .preflight import Check, Preflights, preflights_passed
-from .record import Record, runs_folder
+from .record import Record, records, runs_folder
 from .screen import Block, Screen
 from .sequence import Node, order
 from .session import Options, Session, releases_of
-from .shared import Location, Shared
+from .shared import Location, Shared, Stored
 from .walk.applying import APPLIED, Applied, Applying, moved
 from .walk.graph import Graph, graph
 from .walk.planning import Planning, discard_saved, end, planned_ending
@@ -142,8 +143,7 @@ def _write_repository(checkout: Path, repository: str) -> None:
 def init(
     screen: Screen,
     start: Path,
-    version: str | None,
-    file: str | None,
+    to: str | None,
     key: str | None,
     repository: str,
 ) -> Result:
@@ -169,24 +169,19 @@ def init(
         raise failed(f"{destination} is here already; nothing was made.")
     instance = _instance_key(key)
     releases = releases_of(root)
-    if version is None and file is None:
-        # The newest version this dp-instance runs: not one it only upgrades from, nor one it
-        # can't read.
-        version = next(
-            (
-                item
-                for item in reversed(releases.published())
-                if not releases.older(item) and releases.unread(item) is None
-            ),
+    if to is None:
+        # The newest version this dp-instance reads.
+        to = next(
+            (item for item in reversed(releases.published()) if releases.unread(item) is None),
             None,
         )
-        if version is None:
+        if to is None:
             raise failed(
                 f"No published Platform Version speaks contract number {INTERFACE}, which this "
-                "dp-instance runs: name one with --to, or a Candidate Manifest with --candidate; nothing "
-                "was made."
+                "dp-instance runs: name one, or a Candidate Manifest file, with --to; nothing was "
+                "made."
             )
-    manifest, channel = targets.target(releases, version, file)
+    manifest, channel = targets.target(releases, to)
     found = new_checkout.source(releases, manifest, channel, INFRASTRUCTURE)
     release = targets.title(manifest)
     record = Record.new(
@@ -291,12 +286,6 @@ def _setup(checkout: Path) -> dict:
     return found if isinstance(found, dict) else {}
 
 
-def _configured(checkout: Path, key: str) -> str | None:
-    """A value Infrastructure's `component_setup.json` names, when it's there to read."""
-    found = _setup(checkout).get(key)
-    return found if isinstance(found, str) and found else None
-
-
 def _location(checkout: Path) -> Location:
     """The state account and the instance, as Infrastructure's `component_setup.json` names
     them: tenant and subscription in lowercase, as the other commands read them."""
@@ -316,12 +305,15 @@ def _location(checkout: Path) -> Location:
         ) from None
 
 
-def _share(checkout: Path) -> None:
-    """Create the instance's shared state, or stop naming the command that creates it."""
+def _share(checkout: Path, manifest: Manifest) -> None:
+    """Create the instance's shared state, or stop naming the command that creates it, and store
+    the manifest a candidate's deployment runs, which no published release holds."""
     shared = Shared.at(_location(checkout))
     try:
         shared.create()
         shared.ready()
+        if not published(manifest.origin):
+            shared.add_manifest(manifest, None, family(manifest.platform_version), ())
     except Stop as stop:
         raise failed(
             naming(
@@ -329,6 +321,20 @@ def _share(checkout: Path) -> None:
                 shared.creation,
             )
         ) from None
+
+
+def _init_manifest(state: Path) -> list[Stored]:
+    """The manifest the instance's `initial-deployment init` set the checkout up at, as its run
+    keeps it, which for a candidate no published release holds; none when it can't be read."""
+    found = next(iter(records(state, (INIT,))), None)
+    if found is None:
+        return []
+    origin = str(found.data.get("manifest_origin") or found.manifest_path)
+    try:
+        manifest = parse(found.manifest_path.read_text(encoding="utf-8"), origin)
+    except (OSError, Stop):
+        return []
+    return [Stored(Path(origin).name, manifest, {})]
 
 
 class InitialDeployment:
@@ -342,7 +348,9 @@ class InitialDeployment:
         self.checkout = checkout
         self.copies = {INFRASTRUCTURE: checkout}
         self.manifest = targets.manifest_of(
-            session.instance, session.releases, places.records(self.copies)
+            session.releases,
+            places.records(self.copies),
+            lambda: _init_manifest(session.instance.state),
         )
         self.record = Record.new(
             runs_folder(session.instance.state),
@@ -419,7 +427,12 @@ class InitialDeployment:
                 return running.UNKNOWN
             outputs = applied.attempt(session.instance, self.manifest, self.copies)
             return running.said(
-                session.instance, session.releases, self.manifest, outputs, self.copies
+                session.instance,
+                session.releases,
+                self.manifest,
+                outputs,
+                self.copies,
+                lambda: _init_manifest(session.instance.state),
             )
 
     def walk(self) -> Result:
@@ -448,7 +461,7 @@ class InitialDeployment:
         self.move = initial.move
         moved = self.moved(planning, initial.move)
         if moved:
-            _share(self.checkout)
+            _share(self.checkout, self.manifest)
             self.lock()
             # Once the state is in its account, the Component Outputs hold what is published.
             planning = Planning(
@@ -472,6 +485,7 @@ class InitialDeployment:
                 planning,
                 walked,
                 opening,
+                command="dp-instance initial-deployment apply",
                 auto_approve=self.session.options.auto_approve,
                 finish=lambda: template_access.store(
                     self.screen, self.session.instance.root, self.session.instance.key
@@ -541,14 +555,15 @@ class InitialDeployment:
         walked = graph(nodes[: names.index(initial.through) + 1], planning.published())
         if not moved:
             return walked
-        after = {node.id for node in walked.nodes[names.index(initial.move) + 1 :]}
+        # From the whole order, since the graph leaves out the steps switched off.
+        after = {node.id for node in nodes[names.index(initial.move) + 1 :]}
         return walked.part(after)
 
     def applied(self, node: Node, ended: Applied) -> None:
         """Once the move has applied, the state is in its account: create the shared state there
         and take the run lock."""
         if node.step.name == self.move and ended.status == APPLIED and not self.locked:
-            _share(self.checkout)
+            _share(self.checkout, self.manifest)
             self.lock()
 
 

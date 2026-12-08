@@ -1,8 +1,10 @@
 """The run lock: one per instance, a 60-second lease on the `lock` blob in its shared state.
 
-It works as Terraform's state lock does. `prepare`, `apply`, `plan` and the `secret` commands
-hold it from start to exit, waits for a person's answer included. While the lease is held, the
-blob names the holder, so another command can refuse by naming it. A background thread renews
+It works as Terraform's state lock does. `apply`, the `secret` commands, `component init` and the
+initial deployment hold it from start to exit, waits for a person's answer included, and
+`status` briefly. While the lease is held, the
+blob names the holder, so another command can refuse by naming it, or at a terminal wait for it
+saying who holds it and for how long. A background thread renews
 the lease every 15 to 20 seconds, starting no process: its token is read again only about hourly.
 
 Before each component call and each write to the shared state, the command checks the
@@ -21,12 +23,14 @@ import socket
 import threading
 import uuid
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from . import clock
 from .blobs import BlobError
 from .outcome import NO_CHANGES, Result, Stop, failed
 from .record import now
+from .screen import duration
 from .shared import LOCK, SCHEMA_VERSION, Shared
 
 if TYPE_CHECKING:
@@ -36,6 +40,8 @@ LEASE_SECONDS = 60
 RENEW_EVERY = (15, 20)
 # Seconds a release waits for a renewal under way.
 JOIN_SECONDS = 15
+# Seconds a command at a terminal waits between its tries to take the lock another command holds.
+WAIT_SECONDS = 5
 # What the service answers a renewal of a lease that's no longer this command's.
 LOST = (
     "LeaseIdMismatchWithLeaseOperation",
@@ -50,13 +56,15 @@ EMPTY = (json.dumps({"schema_version": SCHEMA_VERSION}) + "\n").encode()
 @dataclass(frozen=True)
 class Holder:
     """Who holds the run lock: the command, its run once it names one, the person and the
-    workstation, and since when."""
+    workstation, since when, and what the platform ran as the command's header said it as it
+    started, once it says."""
 
     command: str
     run: str | None
     who: str
     host: str
     since: str
+    platform: str | None = None
 
     def describe(self) -> str:
         run = f" for run {self.run}" if self.run else ""
@@ -68,9 +76,25 @@ class Holder:
         named itself yet."""
         try:
             data = json.loads(body)
-            return cls(data["command"], data.get("run"), data["who"], data["host"], data["since"])
+            return cls(
+                data["command"],
+                data.get("run"),
+                data["who"],
+                data["host"],
+                data["since"],
+                data.get("platform"),
+            )
         except (ValueError, KeyError, TypeError):
             return None
+
+
+def held_for(holder: Holder) -> str:
+    """How long the holder has held the run lock, as a person reads it."""
+    try:
+        since = datetime.fromisoformat(holder.since).timestamp()
+    except ValueError:
+        return "a while"
+    return duration(max(clock.now() - since, 0))
 
 
 def operator(shared: Shared) -> dict[str, str]:
@@ -173,6 +197,14 @@ class RunLock:
         if self.holder.run != run:
             self.check()
             self.holder = replace(self.holder, run=run)
+            self._write()
+
+    def say(self, platform: str) -> None:
+        """Name what the platform runs, as this command's header says it, so `status` can say it
+        while this command holds the lock."""
+        if self.holder.platform != platform:
+            self.check()
+            self.holder = replace(self.holder, platform=platform)
             self._write()
 
     def _renew(self) -> None:

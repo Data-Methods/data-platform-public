@@ -334,11 +334,15 @@ class Block:
             parts.append(self.spinning())
         return parts
 
+    def said(self) -> str:
+        """What the block says it is doing: its message, else what its work is doing."""
+        return self.message or (self.doing() if self.doing is not None else "")
+
     def spinning(self) -> Text:
         """The spinner's line: what work with no step of its own does, then the footer."""
         # A spinner with no text renders as Text.
         frame = cast(Text, self.spinner.render(time.monotonic()))
-        said = self.message or (self.doing() if self.doing is not None else "")
+        said = self.said()
         doing = (f"{said}{GAP}", "cyan") if said and not self.name else ""
         return Text.assemble(frame, " ", doing, (self.footer(), "italic"))
 
@@ -359,9 +363,12 @@ class Block:
     def running(self) -> tuple[Text, dict]:
         """The step while it's under way, as a line and as a `running` event, with the
         component's latest line."""
+        said = self.said()
         if not self.name:
+            # A step being planned names itself; anything else is still working at what it says.
+            planning = "" if self.message else said
             line = Text.assemble(
-                ("still working", "cyan"),
+                (planning or "still working", "cyan"),
                 f"{GAP}{self.message}" if self.message else "",
                 f"{GAP}{self.footer()}",
             )
@@ -376,7 +383,7 @@ class Block:
             **self.identity,
             "outcome": self.outcome,
             "seconds": round(self.elapsed(), 1),
-            **({"message": self.message} if self.message else {}),
+            **({"message": said} if said else {}),
         }
         return line, event
 
@@ -450,6 +457,16 @@ class Screen:
         """Start a part of the command, which its result times, ending the one under way."""
         self.end()
         self._part = (title, time.monotonic(), self.waited, reading)
+
+    @contextmanager
+    def timed(self, title: str) -> Iterator[None]:
+        """Time a piece of the part under way as a part of its own, which the result gives beside
+        it, without the time its prompts waited for an answer."""
+        started, waited = time.monotonic(), self.waited
+        try:
+            yield
+        finally:
+            self.ended(title, time.monotonic() - started - (self.waited - waited))
 
     def reading(self, title: str) -> None:
         """Start a part for what the command reads before its first, with the spinner saying

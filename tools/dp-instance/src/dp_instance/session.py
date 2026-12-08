@@ -1,9 +1,9 @@
 """What every command shares: options, screen, instance, releases, shared state and run lock.
 
-The commands that read or change the platform hold the run lock from start to exit. The lock
-lives in the state account the initial deployment creates, so until that account exists every
-command that takes the lock refuses. A run that stopped is never carried on: each command is a
-new run.
+`apply` and the commands that change the platform hold the run lock from start to exit; `plan`
+and `prepare` hold none. The lock lives in the state account the initial deployment creates, so
+until that account exists every command that takes the lock refuses. A run that stopped is never
+carried on: each command is a new run.
 """
 
 from __future__ import annotations
@@ -14,16 +14,13 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import components, gitops, lock, template_access
+from . import clock, components, github, gitops, lock, template_access
 from .instance import Instance, state_folder
-from .manifest import Manifest, Releases, parse
+from .manifest import Releases
 from .outcome import Stop, failed
 from .record import Record, now
 from .screen import Screen
-from .shared import CONTAINER, Shared
-
-# How a stop names a Candidate Manifest taken from the open change.
-CHANGE_MANIFEST = "the open change's candidate"
+from .shared import CONTAINER, Shared, Stored
 
 
 def terminal() -> bool:
@@ -40,6 +37,7 @@ def releases_of(root: Path) -> Releases:
 class Options:
     json: bool = False
     auto_approve: bool = False
+    approve_destroys: bool = False
 
 
 class Session:
@@ -58,10 +56,16 @@ class Session:
         self.lock: lock.RunLock | None = None
         self._operator: dict[str, str] | None = None
         self._held = ExitStack()
-        # The run record to upload as the command ends.
+        # The run's record, which keeps how the command stopped, and the stored manifests, read
+        # once.
         self._kept: Record | None = None
+        self._stored: list[Stored] | None = None
         # Another command's lock and the command's verb, while the command decides whether to ask.
         self._beside: tuple[Stop, str] | None = None
+        # The holder of the run lock this command last said it waits for, once it has said one.
+        self._waited_on: tuple[lock.Holder | None] | None = None
+        # The login the GitHub CLI is signed in with, by host, once asked.
+        self.logins: dict[str, str] = {}
 
     @property
     def interactive(self) -> bool:
@@ -72,6 +76,14 @@ class Session:
             return path.resolve().relative_to(self.instance.root).as_posix()
         except ValueError:
             return str(path)
+
+    def viewer(self, folder: Path, url: str) -> str:
+        """The login the GitHub CLI is signed in with where the repository at ``url`` is, asked
+        once per host."""
+        host = gitops.parse_repository_url(url)[0] or "github.com"
+        if host not in self.logins:
+            self.logins[host] = github.viewer(folder, host)
+        return self.logins[host]
 
     def located(self) -> Shared:
         """The instance's shared state, located from configuration, not yet reached."""
@@ -116,15 +128,21 @@ class Session:
 
     @contextmanager
     def locked(
-        self, command: str, anyway: str | None = None, *, deferred: bool = False
+        self,
+        command: str,
+        anyway: str | None = None,
+        *,
+        deferred: bool = False,
+        waits: bool = True,
     ) -> Iterator[None]:
         """Hold the run lock while the command runs.
 
-        With ``anyway``, the command's verb, a lock another command holds is no refusal at a
-        terminal: a person who says yes runs the command without it. ``deferred`` leaves that to
+        A lock another command holds is waited for at a terminal, until it is released or the
+        person stops the wait with Ctrl-C, unless the command ``waits`` not; without a terminal it
+        refuses. With ``anyway``, the command's verb, it is no refusal at a terminal: a person who
+        says yes runs the command without it. ``deferred`` leaves that to
         the command, which calls `beside_lock` once it knows whether to ask. A stop or an
-        interrupt inside it is kept in the run's record, with its result. On exit, the run's log
-        and record are uploaded first, then the lock is released.
+        interrupt inside it is kept in the run's record, with its result (`recorded`).
         """
         try:
             if not self._account_ready():
@@ -133,7 +151,7 @@ class Session:
                     "lock: the initial deployment creates it. Nothing has changed."
                 )
             try:
-                self._take_lock(command)
+                self._take_lock(command, waits=waits and anyway is None)
             except Stop as stop:
                 if anyway is None or stop.detail.get("reason") != "locked":
                     raise
@@ -141,9 +159,20 @@ class Session:
                     self._beside = (stop, anyway)
                 else:
                     self._go_on_beside(stop, anyway)
+            with self.recorded():
+                yield
+        finally:
+            self._held.close()
+            if self.shared is not None:
+                self.shared.lock = None
+            self.lock = None
+
+    @contextmanager
+    def recorded(self) -> Iterator[None]:
+        """Keep a stop or an interrupt inside it in the run's record, with its result."""
+        try:
             yield
         except (Stop, KeyboardInterrupt) as ended:
-            # Every command that stops inside the lock ends its run recorded here, with its result.
             kept = self._kept
             if kept is not None and kept.status == "running":
                 said = (
@@ -154,16 +183,6 @@ class Session:
                 kept.result(said.ends, said.message)
                 kept.stop(said.status, said.detail.get("reason", said.status), said.message)
             raise
-        finally:
-            try:
-                if self._kept is not None and self.shared is not None:
-                    self.shared.keep(self._kept)
-            finally:
-                # Release the lock however the upload ends, an interrupt included.
-                self._held.close()
-                if self.shared is not None:
-                    self.shared.lock = None
-                self.lock = None
 
     def beside_lock(self, *, asked: bool) -> None:
         """Go on beside the lock another command holds, when `locked` left it to the command:
@@ -185,41 +204,60 @@ class Session:
         if self.screen.choose([("y", anyway.split()[0].lower()), ("n", "stop")], asked) != "y":
             raise stop
 
-    def _take_lock(self, command: str) -> None:
+    def _take_lock(self, command: str, *, waits: bool) -> None:
+        """Take the run lock, waiting at a terminal while another command holds it when the
+        command ``waits``."""
         shared = self.connect()
-        held = lock.RunLock(shared, lock.Holder(command, None, *self._holder(), now()))
-        self._held.callback(held.release)
-        held.acquire()
+        while True:
+            held = lock.RunLock(shared, lock.Holder(command, None, *self._holder(), now()))
+            self._held.callback(held.release)
+            try:
+                held.acquire()
+                break
+            except Stop as stop:
+                if not waits or not self.interactive or stop.detail.get("reason") != "locked":
+                    raise
+                self._wait_for_lock(stop)
         self.lock = shared.lock = held
         self._held.enter_context(components.guarded(held.check))
+
+    def _wait_for_lock(self, stop: Stop) -> None:
+        """Wait a while for the run lock another command holds, saying who holds it and for how
+        long; Ctrl-C stops the wait, as it stops the command."""
+        holder = stop.detail.get("holder")
+        found = lock.Holder(**holder) if holder is not None else None
+        if (found,) != self._waited_on:
+            # Each holder is named once, and the spinner counts the time it has held the lock.
+            self._waited_on = (found,)
+            said = found.describe() if found is not None else "just taken by a command"
+            self.screen.note(
+                f"Another dp-instance command holds the instance's run lock: {said}. Waiting until "
+                "it is released; Ctrl-C stops waiting."
+            )
+        held = f", held for {lock.held_for(found)}" if found is not None else ""
+        self.screen.working(f"Waiting for the run lock{held}")
+        clock.sleep(lock.WAIT_SECONDS)
 
     def _holder(self) -> tuple[str, str]:
         return self.operator["who"], self.operator["host"]
 
     def name(self, run: Record) -> None:
-        """Keep the run's record: name it on the run lock, when held, and upload it as the command
-        ends.
-        """
+        """Keep the run's record, which keeps how the command stopped, and name it on the run
+        lock, when held."""
         self._kept = run
         if self.lock is not None:
             self.lock.name(run.id)
 
-    def change(self) -> dict | None:
-        """The instance's open change, as its shared state records it."""
-        return self.shared.change() if self.shared is not None else None
+    def say_on_lock(self, platform: str) -> None:
+        """Name on the run lock, when held, what the platform runs as the header says it."""
+        if self.lock is not None:
+            self.lock.say(platform)
 
-    def candidates(self) -> list[Manifest]:
-        """The Candidate Manifest the open change was prepared with, if it has one.
-
-        It is what `main` records once the change's pull requests are merged, and it is read from
-        the shared state, so any workstation has it.
-        """
-        change = self.change() or {}
-        text = change.get("manifest")
-        try:
-            return [parse(text, str(change.get("candidate") or CHANGE_MANIFEST))] if text else []
-        except Stop:
-            return []
+    def stored(self) -> list[Stored]:
+        """The manifests the shared state stores, which no published release holds, read once."""
+        if self._stored is None:
+            self._stored = self.connect().manifests()
+        return self._stored
 
 
 def who(item: dict) -> str:

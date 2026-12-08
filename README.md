@@ -1,9 +1,8 @@
 # dp-instance
 
-`dp-instance` makes every change to a Platform Instance, an upgrade or a Configuration Change:
-it prepares the change as pull requests, then applies it once they merge, running each
-component's steps in order. It shows each plan and asks before it changes the platform. It also
-manages the instance's secrets and template access. Read a command's section before you run it.
+`dp-instance` deploys what a Platform Instance's repositories' `main` holds, running each component's
+steps in order, and builds each Platform Upgrade. It shows each plan and asks before it changes
+the platform. It also manages the instance's secrets and template access. Read a command's section before you run it.
 
 - [Release Manifests](platform-releases/README.md): one per Platform Version.
 - [Linux Bastion VM](tools/bastion-vm-linux/README.md): a private Linux VM for platform work.
@@ -30,14 +29,14 @@ uv tool install --reinstall "git+https://github.com/Data-Methods/data-platform-p
 uv tool update-shell
 ```
 
-In an instance folder, `dp-instance self update` installs the newest version that runs the
-Platform Version `main` records, and never one older than yours; elsewhere, the newest.
-`dp-instance self update --to <version>` installs an exact one. On Windows the install runs once
-the command ends: wait until the install log it names says it's installed.
+`dp-instance self update` installs the `dp-instance` a Release Manifest names: in an instance
+folder, that of the Platform Version Infrastructure's `main` records; elsewhere, the newest
+published. `dp-instance self update --to <version>` reads the release named instead. On Windows
+the install runs once the command ends: wait until the install log it names says it's installed.
 
-Each release names the oldest `dp-instance` that runs it. When a release needs another
-`dp-instance`, a command stops before it changes anything and names the version; `dp-instance
-status` says so ahead of time.
+Each release names its `dp-instance`. When a release needs another, a command stops before it
+changes anything and names `dp-instance self update --to <version>`; `dp-instance status` says so
+ahead of time.
 
 ## Set Up
 
@@ -51,12 +50,12 @@ dp-instance setup --repository <Client Infrastructure Repository URL>
 
 `setup` clones that repository, then every Component Repository its
 `config/infrastructure/components.json` lists that isn't here. It shows each checkout's
-folder, its template and its GitHub repository, then the components the list names, and asks
-before it writes the repository map, `.dp-instance/repositories.json`; without a terminal,
-`--auto-approve` writes it. A Managed Repository is the data engineers' to check out, so `setup`
+template, its folder and its GitHub repository, then the components the list names. It lists
+the changes to the repository map, `.dp-instance/repositories.json`, under `Changes to the map:`,
+and writes it, or says the map is as it was. In a folder already set up, run `dp-instance setup` with no
+`--repository`. A Managed Repository is the data engineers' to check out, so `setup`
 leaves it alone. On a deployed instance, `setup` ends by naming `dp-instance template-access setup`, which restores the
-template keys from the vault: on a candidate's commits, the development repositories' keys,
-storing this workstation's when the vault holds none.
+template keys from the vault.
 
 After you move a checkout, delete its `.venv` and run `uv sync --locked` in it, with the extras
 its own docs use, such as `--extra workspace` in the Managed Repository.
@@ -77,7 +76,7 @@ dp-instance initial-deployment apply
 2. In a new, empty folder that no sync client manages, `initial-deployment init --repository`
    takes the instance's own repository on GitHub, `https://<host>/<owner>/<name>`, which must
    have no commit yet: the platform adopts it only while it is empty. It gets the template into a
-   checkout named after that repository, at the newest published Platform Version or the one
+   checkout named after that repository, at the newest published Platform Version or the release
    `--to` names, sets the repository as its `origin`, copies the template's sample
    configuration into its `config/`, with the repository's address, commits that on `main` as the
    baseline and writes the repository map. Set each value there and commit it: the instance's
@@ -114,11 +113,13 @@ dp-instance component init <template> --repository <URL>
 others, sets it up, gives it that repository as its `origin` and writes its entry in your
 Infrastructure checkout, and adds the checkout to the repository map. Commit the entry on a branch
 there. Set your own values in the new checkout's `config/`, which starts as the template's sample
-configuration, and commit it to its `main`. Then make the change that
-adds the entry, as any other: the apply creates the repository and pushes `main`.
+configuration, and commit it to its `main`. Then make the config change that adds the entry, as
+any other: the apply creates the repository and pushes `main`. Until GitHub has that `main`, no
+branch of the new repository is planned or applied.
 
-`dp-instance` works only on the components `components.json` lists. A component that is deployed
-but missing from the list stops `plan`, `apply` and `prepare --to` until its entry is back.
+`dp-instance` works only on the components `components.json` lists. `plan` and `apply` note a
+component that is deployed but missing from the list: nothing manages it until its entry is
+back.
 
 ## Commands
 
@@ -127,144 +128,177 @@ dp-instance status                           # where the instance stands; change
 dp-instance setup                            # clone the repositories missing here, and map them
 dp-instance setup --repository <URL>         # in a new folder: clone the Infrastructure repository first
 dp-instance preflight                        # each component's own checks of this workstation
-dp-instance preflight --to <version>         # the checks of that Platform Version's templates
-dp-instance prepare                          # write your branch's commits into a change here
-dp-instance prepare --to <version>           # write an upgrade to the next required stop here
-dp-instance prepare --and-open               # write the change, push it and open its pull requests
-dp-instance prepare --update-open            # add your commits to the open change
-dp-instance plan --local|--open|--main       # plan the local change, the open change or main; changes nothing
-dp-instance plan --open --update-pull-requests         # also write the plan into the open change's pull requests
+dp-instance preflight --to <version>         # the checks of that release's templates
+dp-instance prepare --to <version>           # build an upgrade here and show it; writes nothing else
+dp-instance prepare --to <version> --open-prs   # also push platform-<version> and open its pull requests
+dp-instance plan                             # plan main; changes nothing
+dp-instance plan --to <version>              # plan an upgrade as prepare builds it
+dp-instance plan --branch <name>             # plan a pushed branch in place of main
+dp-instance plan --branch <name> --update-prs          # also write the plan on its pull requests
 dp-instance plan --step <repo/component/step>          # plan one step alone, as things stand
+dp-instance plan --component <key>           # plan one component's steps alone
 dp-instance apply                            # plan every step, ask, then apply main as merged on GitHub
+dp-instance apply --component <key>          # plan and apply one component's steps alone
+dp-instance apply --step <repo/component/step>         # plan and apply one step alone
 dp-instance initial-deployment init|plan|apply         # deploy a new instance's Terraform state account
 dp-instance component init <template> --repository <URL>   # get a joining component's template, and list it
 dp-instance template-access setup|check      # set up or check this workstation's template access
+dp-instance vscode                           # keep .dp-instance out of VS Code's repository list
 dp-instance secret list [<name>]             # every secret, or one, and its state
 dp-instance secret set <name>                # replace the values you supply of one secret
 dp-instance secret reload [<name>]           # restart what reads a secret changed in Key Vault
 dp-instance secret rotate <name>             # replace a platform-generated secret
 dp-instance unlock <run>                     # clear the run lock a hung command holds
-dp-instance self update [--to <version>]     # install the newest dp-instance that runs the platform, or an exact version
+dp-instance self update [--to <version>]     # install the dp-instance a Release Manifest names
 dp-instance --version                        # the installed dp-instance version
 ```
 
 A command's first line names the instance. Its second says what the platform runs, such as
-`Platform 2026.9.0, candidate 40`, from what each component applied: two releases while an upgrade
-is part applied, or `Platform not applied yet` or `Platform unknown`. Its third says what the command
-works on, with the release it goes to when that differs. `preflight` and the commands that work on no
-release don't say what the platform runs.
+`Platform 2026.9.0`, from what each component applied: where it stands and where it
+is going while an upgrade is part applied, such as `Platform 2026.8.0, upgrading to 2026.9.0`, or
+`Platform not applied yet` or `Platform unknown`. Its third says what the command works on, with
+the release it goes to when the line above doesn't end with it. `preflight` and the commands that
+work on no release don't say what the platform runs.
 
 `dp-instance status` says where the instance stands. While another command holds the run lock,
-it says that `dp-instance unlock <run>` clears it, for if that command hangs. It lists what is merged
-and not applied, then the instance's change, with who opened it, and yours when it is only local.
-A change is `local`, `open` once its pull requests open, `merging` while only some have merged,
-`merged`, then `applying` while an apply runs it or after one stopped, saying `Running` or how it
-stopped. `Left to apply:` names the components an apply that stopped partway left. While any
-component is behind `main`, it names the checks the last apply here stopped at and went past:
+it says what the platform ran as that command started, and that `dp-instance unlock <run>` clears
+the lock, for if that command hangs. It lists what is merged and not applied; under `Open pull
+requests:`, each open pull request of a `platform-` branch, with who opened it. `Left to apply:` names the components
+an apply that stopped partway left, and `Not at main, behind an output that
+changed:` those an apply of one component left behind. While any component is behind `main`, it
+names the checks the last apply here stopped at and went past. It shows this workstation's last run
+only when it stopped, failed or still runs, and tells a run still under way from one whose
+command ended without finishing. With nothing under way, it says `Nothing under way.`
 
 ```text
 dm-canary
 Platform 2026.9.0
-dp-instance 8.0.0
+dp-instance 11.0.0
 
 Merged, not applied:
 data-platform-infrastructure
 - Raise the workloads pool (#921)
-- Configuration change (#922)
+- Platform upgrade to 2026.9.1 (#922)
 
-Change (merging):
-Configuration change, by Example-Operator
-data-platform-infrastructure
-- https://github.com/Example/data-platform-infrastructure/pull/922 (merged)
-data-platform-iot
-- https://github.com/Example/data-platform-iot/pull/88
-
-Last run:
-20261118-234837-prepare
-Opened: 2 pull requests to review in GitHub. Merge them together, once every one is approved.
-
-Repositories:
+Repositories and components:
 data-platform-infrastructure   1.0.38
 - infrastructure
 - data-engineering
+
 data-platform-iot   1.0.12
 - iot
 ```
 
-`plan`, `prepare`, `apply` and each pull request's description give the same list: each commit of
-`main` since the platform applied that repository, however it was merged. It refuses nothing, so
-merges can be batched. `status` and `plan` also say when `main` holds commits the change doesn't;
-`dp-instance prepare` rebuilds the local change on the latest `main`, and `dp-instance prepare
---update-open` the open one. `status` names an open pull request
-that GitHub holds at another commit than the one pushed.
+`plan`, `apply` and each plan comment give the same list: each commit of `main` since
+the platform applied that repository, however it was merged, so merges can be batched.
 
 `dp-instance preflight` runs each component's checks of this workstation: its tools, its sign-in
-and its access. It checks `main`'s code, or with `--to <version>` that Platform Version's
-templates, before you prepare it. It changes nothing and holds no run lock, so it runs beside any
+and its access. It runs them with `main`'s code, or with `--to <version>` with that
+release's templates, before you prepare it. It changes nothing and holds no run lock, so it runs beside any
 command, signed out or before the state account exists. `prepare`, `plan` and `apply` run no
 preflight; `initial-deployment plan` runs Infrastructure's.
 
-On an instance whose `main` is at a release older than this `dp-instance` runs, it runs only
-`status`, `prepare --to` and `preflight --to`, and every other command names the newest published
-`dp-instance` that runs that release. Preparing the upgrade, merging it and applying it take the
-instance across.
+On an instance below Platform 2026.9.0, every command that reads the instance's release stops and
+names the install of dp-instance 8.0.0, which upgrades it, then `dp-instance prepare --to
+2026.9.0`.
 
 ## Make a Change
 
-A change is prepared, planned, reviewed, merged, then applied:
+A Platform Instance runs what its repositories' `main` holds. Three commands change it:
+
+- `dp-instance prepare` builds a Platform Upgrade on your workstation and shows it.
+- `dp-instance plan` shows what a change would do in the cloud.
+- `dp-instance apply` deploys `main`.
+
+Nothing leaves your workstation unless you ask: `prepare --open-prs` pushes and opens pull
+requests, `plan --update-prs` writes the plan on them. Nothing is deployed until it is merged.
+`dp-instance` reads branches from GitHub, never from a checkout, so push first.
+
+### What To Change
+
+`prepare` and `plan` take the same target, `--to <version>`: a Platform Release.
+
+`plan --branch <name>` plans a branch of the instance's repositories, each repository without it
+at `main`. `plan` and `apply` take `--component <key>` or `--step <name>` to narrow them.
+
+### Branches
+
+- **Yours** are ordinary git: configuration in the instance's repositories.
+- **`dp-instance`'s** are named from the target: `platform-<version>` for an upgrade, one open per
+  repository. You review and merge their pull requests and never commit to them: a commit there that `dp-instance` didn't
+  write stops `prepare` before any push.
+
+### A Configuration Change
 
 ```bash
-dp-instance prepare                 # or: dp-instance prepare --to <version>
-dp-instance plan --local
-dp-instance prepare --and-open
-# review in GitHub; merge them together, once every one is approved
+git switch -c tune-workers                   # in each of the instance's checkouts you change
+# edit config/<component>/, then: uv run --locked dp-<component> config check
+git commit -am "Tune the workers"
+git push -u origin tune-workers              # then open the pull request, in each
+dp-instance plan --branch tune-workers --update-prs    # the plan, on each pull request
+# review and merge the pull requests, together
 dp-instance apply
+dp-instance plan                             # ends with no changes
 ```
 
-**Prepare.** For a Configuration Change, edit the configuration on a branch of your checkout,
-commit it and run `dp-instance prepare`. For an upgrade, run `dp-instance prepare --to <version>`,
-the next required stop, once `main` is applied; its release notes say what changed. A fix release
-of the Platform Version `main` records needn't wait for the apply.
+Use one branch name in every repository you change.
 
-`prepare` writes the change in its own copy of each repository, on `platform-change` or
-`platform-<version>`. It runs no step and pushes nothing. It adds the commits on your branch that
-`main` doesn't hold. An upgrade also runs each repository's `upgrade` and each component's
-`migrate`, commits what each wrote, and names each file restored over your edit, or removed with
-it. Under `Prepared:` it lists each repository's commits it wrote, and counts the files the change adds,
-changes and removes there; a moved file is one added and one removed.
+### A Platform Upgrade
 
-```text
-Prepared:
-data-platform-infrastructure
-- 307401233d08 Upgrade to Platform 2026.10.0
-- 22 files added, 71 changed, 72 removed
+```bash
+dp-instance self update --to <version>
+dp-instance preflight --to <version>
+dp-instance prepare --to <version>           # optional: what changes in each repository, nothing written
+dp-instance prepare --to <version> --open-prs   # pushes platform-<version> and opens its pull requests
+dp-instance plan --to <version> --update-prs    # the plan, on each pull request
+# review and merge the pull requests, together
+dp-instance apply                            # stops for any work outside the platform, and opens the Adoption PR
+# the data engineers merge and release the Adoption PR
+dp-instance plan                             # ends with no changes
 ```
 
-At a terminal, a plain `prepare` with no local change first asks what to
-prepare, your edits or an upgrade, and for an upgrade which Platform Version. Your checkout is
-only an input: edits you haven't committed are left out, or committed to your branch first when
-you say so at a terminal. An upgrade starts from what the platform applied, so an upgrade's first
-prepare leaves your uncommitted edits out without asking. `prepare --to` asks whether to include
-your commits that `main` doesn't hold; a script leaves them out and names them.
+Run `prepare --to <version>` for the next required stop once `main` is applied; its release notes
+say what changed.
 
-The local change is recorded in `.dp-instance/prepared.json`. `prepare` builds it again every time,
-from `main` and your checkouts; preparing another change replaces it.
+`prepare` builds in its own copy of each repository, from `main` as GitHub holds it, in each
+repository whose template commit the target changes: the repository's `upgrade`, then each of its
+components' `migrate`, committing what each wrote. It names each file restored over your edit, or
+removed with it, then each repository's commits and the files it changes. With `--open-prs` it
+pushes the branch and opens one pull request per repository, or updates those open. It closes
+your own open pull request of another `platform-` branch in each repository it pushes to, and of
+its own branch in a repository the target leaves as it is. Running it again
+updates them. It runs no step and plans nothing. While a Platform Upgrade is merged in part,
+`plan` and `apply` stop, naming it: merge its remaining pull requests, or run its `prepare …
+--open-prs` again, which builds the rest.
 
-**Plan.** `dp-instance plan` plans every step and changes nothing: `--local` the local change,
-`--open` the open change and `--main` `main` as GitHub holds it. With none, a terminal asks which
-of those there are, and a script names them and stops. When `main` has commits the change doesn't,
-it says so and asks before planning it. It writes its plan to a run of its own
-and names the commits of your branch that no prepare has taken. It shows what `apply` shows
-before its question, in this order: each step whose plan changes something, with its counts in
-Terraform's words and its plan's file; each deferred deploy step; under `Plan Summary:`, the steps
-counted by outcome, deploy steps and checks apart; then the checks that didn't pass, those that
-block first, each with its count of items and its file; and each step in error. A step is named
-with its place in the run first, `[58] data-engineering/snowflake`, which its plan file starts with,
-wherever a run names it. A check that didn't pass is `not passed, blocking` or `not passed,
-non-blocking`, in the same words and colours wherever it shows.
+### A Component Joining
 
-`dp-instance plan --open --update-pull-requests` also writes the plan into each of the open change's
-pull requests' descriptions while each is at the commit planned.
+```bash
+dp-instance component init data-platform-iot --repository https://github.com/<owner>/<instance>-data-platform-iot
+# Infrastructure checkout: commit the new entry in config/infrastructure/components.json on a branch, push, open its pull request
+# the new checkout: set your values in config/ and commit them to its main
+dp-instance plan --branch add-iot --update-prs
+# review and merge the pull request
+dp-instance apply                            # creates the repository, pushes its main and deploys the component
+```
+
+`component init` takes the template at the instance's own release; see [Add a
+Component](#add-a-component).
+
+## Plan
+
+`dp-instance plan` plans every step of `main` as GitHub holds it and changes nothing. With `--to`
+it builds the target as `prepare` does, in its own copies, and plans that; with
+`--branch <name>` it plans that branch in each repository that has it, every other at `main`. When
+`main` has commits a branch lacks, a note names them: the plan shows them undone. It writes its
+plan to a run of its own. It shows what `apply` shows before its question, in this order: each
+step whose plan changes something, with its counts in Terraform's words and its plan's file; each
+deferred deploy step; under `Plan Summary:`, the steps counted by outcome, deploy steps and checks
+apart; then the checks that didn't pass, those that block first, each with its count of items and
+its file; and each step in error. A step is named with its place in the run first, `[58]
+data-engineering/snowflake`, which its plan file starts with, wherever a run names it. A check that
+didn't pass is `not passed, blocking` or `not passed, non-blocking`, in the same words and colours
+wherever it shows.
 
 ```text
 Step Change Details:
@@ -298,30 +332,16 @@ Remaining items from non-blocking check failures:
 - handoffs/infrastructure/monitoring-dns-check.md
 ```
 
-**Pull requests.** `dp-instance prepare --and-open` pushes exactly the commits prepared and
-opens one pull request per repository, listed under `Pull requests:`. Merge them together, once
-every one is approved. Each carries the
-same description: an upgrade's versions and release notes, or a Configuration Change's commits; the
-change's pull requests; the files restored over an edit; what is merged and not applied; and the
-plan of the whole platform, as the screen shows it without its files. It carries the newest plan
-made here while a plan would say the same: of exactly the commits pushed, with no `main` moved and
-nothing applied since. Otherwise it says it isn't planned. What doesn't fit in a description is cut
-from the plan first, then the merged list, the commits and the files restored. It first checks that
-the GitHub CLI is signed in on the repositories' host, and names `gh auth login --hostname <host>`
-when it isn't.
-
-An instance has one open change. While it is open, `prepare --and-open` keeps your change local,
-and `prepare --update-open` adds your commits to the open change; on another operator's change it
-asks first, since each of its pull requests then needs approving again. A change whose pull
-requests were all closed isn't open. In a Configuration Change, a closed pull
-request drops out; an upgrade partly merged waits for its closed pull requests to be reopened and
-merged.
+`plan --update-prs` also writes the plan in a comment on each open pull request of the target or
+branch, with what is merged and not applied: one comment per person per pull request, kept up to
+date, written only while each pull request holds exactly what was planned.
 
 ## Apply
 
-Merge the change's pull requests together in GitHub, then run `dp-instance apply`. It works from
-`origin/main` in its own copy. It refuses a change only part of which `main` holds, and applies
-`main` beside a change not merged yet, listing it under `Change (open), not in this apply:`.
+Merge a branch's pull requests together in GitHub, then run `dp-instance apply`. It works from
+`origin/main` in its own copy. It refuses while a Platform Upgrade is merged in part. While a
+change dp-instance 8.0.0 recorded is open, it asks GitHub about its pull requests, so it needs the
+GitHub CLI signed in.
 
 1. It plans every step, as `plan` does, and saves each deploy step's plan under
    `.dp-instance/runs/<run>/plans/`. A step behind a step with changes is deferred, planned in its
@@ -376,10 +396,9 @@ Merge the change's pull requests together in GitHub, then run `dp-instance apply
 Approval is the call of the person accountable for the instance. Stop and ask about any destroy
 (`-`) or replace (`-/+`) of data, or a change the release notes don't explain.
 
-`apply --auto-approve` asks nothing for a change that destroys nothing. A destroy or replacement,
-or a change that doesn't say whether it destroys, still needs a person at a terminal. Without one,
-such a change ends the apply, naming it: before anything applies, or, when a step planned again in its turn has it, at
-that step, after the steps before it have applied.
+`apply --auto-approve` asks nothing for a change that destroys nothing, and stops at a destroy or
+replacement. With `--approve-destroys` too it goes through each one the plan names, shows them
+under `These destroy or revoke:` and lists them in the run's record as `approved_destroys`.
 
 While the steps apply:
 
@@ -395,31 +414,77 @@ While the steps apply:
   shows only that check and offers `r retry    q stop`: `r` runs that check again once the work is
   done, the answers' line becoming `retrying...`, and the apply goes on if it passes. Otherwise the
   apply ends there, nothing after it applied, listing the check under `Stopped at a blocking
-  check:`. A check that is its component's last step, as `adoption-release-check` is, holds no step
-  back: the components after it apply, `r` is offered once they have, and the apply ends with exit
+  check:`. A check that blocks and is its component's last step holds no step back: the components after it apply, `r` is offered once they have, and the apply ends with exit
   code 2, naming the check, while it doesn't pass. A check that doesn't block holds nothing back; the
   apply ends listing it under `Remaining items from non-blocking check failures:`.
 - A step whose apply fails ends the apply there.
 
-Each component's applied commit is recorded once its last step is done. An apply that finishes
-the open change clears it; your local change stays until `main` holds it. One that stops leaves
-nothing behind but the platform and how it stopped: run `dp-instance apply` again.
+Each component's applied commit is recorded once its last step is done. One that stops leaves
+nothing behind but the platform and how it stopped, which `status` shows: run `dp-instance apply`
+again.
 
 Never stop a run while a step applies. Ctrl-C reaches the component, which ends once Terraform
-finishes what it started; a second Ctrl-C stops it at once. A run that stops can leave work held:
+finishes what it started; a second Ctrl-C stops it at once. Ctrl-C at a question stops the apply,
+exit code 2, applying nothing more. A run that stops can leave work held:
 run `dp-instance apply` again promptly.
 
 When an apply opens the Managed Repository's Adoption PR, its Production Data Engineers merge it,
-which deploys Integration, and release it, which deploys Production. The upgrade is complete when
-`dp-instance plan --main` ends with no changes. The next upgrade can be prepared only once the Adoption PR
-is released. One that can't pass its checks can be closed: the next apply opens it again.
+which deploys Integration, and release it, which deploys Production. The upgrade is complete once
+it is released and `dp-instance plan` ends with no changes. The next upgrade can be
+prepared only once the Adoption PR is released; a config change goes
+on meanwhile. One that can't pass its checks can be closed: the next apply opens it again.
+
+## One Component
+
+`dp-instance plan --component <key>` plans one component's steps alone, and `dp-instance apply
+--component <key>` plans and applies them. The key is the component's in
+`config/infrastructure/components.json`, such as `datahub`. A key the list doesn't hold, or a
+component not deployed yet, is refused, listing the keys it takes.
+
+The component's steps read what the components before it have published, and none of theirs is
+planned. A step whose input isn't published ends in error. A line names each component it reads
+from whose applied commit isn't `main`'s, and each one recorded as behind an output:
+
+```text
+datahub reads infrastructure, applied at 1a2b3c4, behind main; planned against what it has published.
+```
+
+`plan --component` takes `--branch` as `plan` does. Its plan is the component's alone, and no pull
+request takes it.
+
+`apply --component` ends naming each component that reads an output it changed, under `Behind
+<component>, whose outputs changed:`. `status` names, from every workstation, each of those that
+it doesn't list as merged and not applied, under `Not at main, behind an output that changed:`,
+until that component is applied, alone or by `dp-instance apply`. Before its first step applies,
+it records every component that reads from it as behind the component itself, and keeps that
+record when it ends before its outputs are compared, as after Ctrl-C: `status` then names the
+component alone, with no output, and the apply says so in one line. The components it didn't
+apply stay under `Merged, not applied:` or `Left to apply:`.
+
+An upgrade to a Platform Version, and the Completion Check that ends it, `dp-instance plan`
+ending with no changes, are always the whole platform. `apply --component` refuses while any
+component last applied another Platform Version than its repository's `main` is on, or one it
+can't read, and names `dp-instance apply`. A fix release leaves a repository whose template it
+doesn't change on the Platform Version before it, which refuses nothing. The run lock names the
+component, as `dp-instance apply --component datahub`.
+
+`dp-instance apply --step <repo/component/step>` plans and applies one step alone, as `apply
+--component` does its component's steps, and refuses what that refuses; a name that is no step's
+is refused as `plan --step` refuses it. It records no applied commit, so a component under
+`Merged, not applied:` stays there until `apply --component` or `apply` applies it whole. The run
+lock names the step.
+
+`plan --step` and `apply --step` also take a step's name alone, as `--step cluster`, when only one
+step of the instance has it; a name several steps have is refused, listing their full names.
 
 ## Several Operators
 
-The instance has one open change, which `status` shows from every workspace with who opened it.
-While it is open, prepare yours locally and open it once that change is applied, or add to it with
-`prepare --update-open`. Apply from the workspace that merged, right after merging. Run
-`dp-instance self update` to stay on the `dp-instance` that runs the platform.
+The shared state holds what every workstation needs: the run lock and the components an apply of
+one left behind.
+
+- Different components: each person applies their own; neither touches the other's.
+- `prepare` and `plan` hold no run lock: each builds in its own copies, fetched again each run.
+  `apply` and the `secret` commands take turns.
 
 ## Secrets
 
@@ -441,8 +506,8 @@ dp-instance secret set datahub-oidc --file client_secret=./client-secret.txt --a
 ```
 
 With every field given, it asks only about the readers it restarts, which `--auto-approve`
-approves, and never about another command's run lock: giving the values is the intent to set them. Without a terminal, a field not given ends the command, naming
-it. The check's file names the environment variables that can supply a secret instead.
+approves, and never about another command's run lock: giving the values is the intent to set them.
+Without a terminal, a field not given ends the command, naming it. The check's file names the environment variables that can supply a secret instead.
 
 ## How a Command Ends
 
@@ -453,8 +518,8 @@ A command ends one of three ways, as Terraform does:
   person supplies, or outside work the run waits on.
 - **Error:** exit code 1, wrong usage and a sign-in to renew included.
 
-A command that wrote a change, such as `prepare`, or planned one ends 2, so a shell's `&&` stops
-after it. So does `prepare --and-open` while a pull request is left to merge.
+A command that planned a change ends 2, so a shell's `&&` stops after it. So does `prepare` while
+a change is left to push or a pull request to merge.
 
 A command ends with a sentence saying how it ended, then, when it keeps one, its run record and the
 command's time:
@@ -483,12 +548,15 @@ holds the rights; how to do the work is that system's own process.
 
 ## The Run Lock
 
-`prepare`, `plan`, `apply`, `component init` and the `secret` commands hold the instance's run
-lock while they run. They refuse while another command holds it, naming who and since when, and
-before the state account exists, naming `dp-instance initial-deployment apply`. With no
+`apply`, `component init`, `initial-deployment apply` and the `secret` commands hold the
+instance's run lock while they run. At a terminal they wait while another command holds it, naming who and since
+when; without one, or with `--json`, they refuse. The `secret` commands don't wait: at a terminal
+they ask whether to go on beside it, and `secret set` with every field given goes on without
+asking, so it can answer an apply that waits for a value.
+They all refuse before the state account exists, naming `dp-instance initial-deployment apply`. With no
 `platform-runs` container in the account, they and `unlock` refuse, naming the container and the
 account and giving the `az storage container create` command that creates it. `status` holds the
-lock only while it reads; the other commands hold none. A command that crashes releases the lock
+lock only while it reads; the other commands, `prepare` and `plan` among them, hold none. A command that crashes releases the lock
 within a minute. `dp-instance unlock <run>` clears it, only for a command that hangs while its
 process is alive.
 
@@ -523,6 +591,6 @@ is:
 
 | Exit code | Result `status` | What the result carries |
 | --- | --- | --- |
-| 0 | `no-changes` | `message` |
+| 0 | `no-changes` | `message` and, for a plan with nothing to plan, `reason` (`nothing-to-plan`) |
 | 1 | `error` | `message` and, for a run's error or wrong usage, `reason` (`usage` for wrong usage) |
 | 2 | `changes` | `left`: each thing left, with its `entry`, its `kind` (`change`, `deferred`, `check` or `question`) and its `summary` |

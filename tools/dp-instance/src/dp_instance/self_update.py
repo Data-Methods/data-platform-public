@@ -1,13 +1,11 @@
-"""`dp-instance self update`: install the newest published dp-instance that runs the instance's
-platform, or with `--to` an exact one.
+"""`dp-instance self update`: install the dp-instance a Release Manifest names.
 
-Each published version is a `dp-instance/X.Y.Z` tag of data-platform-public, which uv installs
-from. In an instance folder, `self update` fetches the Infrastructure checkout's `origin/main` and
-takes the Platform Version its record names, so a `main` partly merged goes by Infrastructure's.
-It installs the newest published version that runs that release (`Releases.runner`), and never
-one older than the installed. Outside an instance folder it installs the newest. `--to` installs
-exactly the version it names and keeps nothing; the version it installs refuses, when it runs, a
-release it doesn't run. The command starts no run, so there is nothing to resume.
+The manifest is the one `--to` names, a published Platform Version or a manifest file; else, in
+an instance folder, the published release Infrastructure's `origin/main` records, which names its
+commit; else the newest published. Its `dp_instance` entry is read before anything else of it, so
+a manifest this dp-instance can't read still names the one that can: a commit and version, the
+oldest dp-instance that runs a published release, or a candidate's development commit. The
+command starts no run, so there is nothing to resume.
 
 Windows keeps a running program's files in use, so there dp-instance hands the install to uv in a
 process of its own. That process waits for dp-instance and the launchers that started it to end,
@@ -24,8 +22,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import gitops, installed, manifest, processes
-from .instance import Instance, SourceRecord
+from rich.text import Text
+
+from . import gitops, installed, manifest, processes, targets
+from .instance import INFRASTRUCTURE, Instance, SourceRecord
 from .manifest import Releases
 from .outcome import NO_CHANGES, Result, failed
 from .screen import Screen
@@ -87,13 +87,6 @@ if console != "0" and kernel.AttachConsole(int(console)):
     except OSError:
         pass
 """
-
-
-def published() -> list[str]:
-    """Every published dp-instance version, oldest first."""
-    return manifest.tool_versions(
-        gitops.remote_refs(manifest.RELEASES_URL, f"{manifest.TOOL_TAG_PREFIX}*")
-    )
 
 
 def chain() -> tuple[list[int], int | None]:
@@ -217,20 +210,6 @@ def windows() -> bool:
     return sys.platform == "win32"
 
 
-def main_runner(releases: Releases, record: SourceRecord | None) -> tuple[str | None, str]:
-    """The newest published dp-instance that runs the release Infrastructure's record on `main`
-    names, and that release as a sentence names it; None when it names no published release, or
-    no published dp-instance runs it."""
-    version = record.platform_version if record is not None else None
-    if record is not None and record.channel != "stable":
-        return None, f"a candidate of Platform {version}" if version else "a candidate"
-    if version is None:
-        return None, "no Platform Version"
-    if version not in releases.published():
-        return None, f"Platform {version}"
-    return releases.runner(version), f"Platform {version}"
-
-
 def _main_record(root: Path) -> SourceRecord | None:
     """Infrastructure's record on its checkout's `origin/main`, fetched now."""
     infrastructure = Instance.load(root).infrastructure
@@ -244,58 +223,84 @@ def _main_record(root: Path) -> SourceRecord | None:
     return SourceRecord.read(infrastructure.path, "refs/remotes/origin/main")
 
 
+def _manifest(screen: Screen, start: Path, to: str | None) -> tuple[str, str, str]:
+    """The manifest's raw JSON, its origin and its title: the one ``to`` names, the published
+    release the instance's Infrastructure `main` records, or the newest published."""
+    if to is not None and not targets.is_version(to):
+        found = read_text(Path(to))
+        return found, to, Path(to).name
+    root = Instance.locate(start)
+    # Outside an instance folder the releases are read into a folder of their own, then dropped.
+    releases = (
+        releases_of(root)
+        if root is not None
+        else Releases(Path(tempfile.mkdtemp(prefix="dp-instance-")) / "releases.git")
+    )
+    screen.begin("the Release Manifest")
+    published = releases.published()
+    if to is not None:
+        if to not in published:
+            raise failed(f"Platform {to} isn't published. Nothing installed.")
+        return releases.text(to), f"platform-release/{to}", f"Platform {to}"
+    if root is None:
+        if not published:
+            raise failed("No Platform Release is published yet. Nothing installed.")
+        newest = list(published)[-1]
+        return releases.text(newest), f"platform-release/{newest}", f"Platform {newest}"
+    record = _main_record(root)
+    version = record.platform_version if record is not None else None
+    named = (
+        record is not None
+        and version in published
+        and (releases.document(version).get("sources") or {}).get(INFRASTRUCTURE) == record.commit
+    )
+    if version in published and not named:
+        # Infrastructure's `main` carries a source on a published release.
+        raise failed(
+            f"This instance runs a source on Platform {version}. Run `dp-instance self update "
+            f"--to {version}`, which installs the dp-instance its release names. Nothing installed."
+        )
+    if not named or version is None:
+        raise failed(
+            "This instance runs a candidate, which no published release names. Run "
+            "`dp-instance self update --to <its candidate file>`. Nothing installed."
+        )
+    return releases.text(version), f"platform-release/{version}", f"Platform {version}"
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise failed(
+            f"{path} can't be read: {error.strerror or error}. Nothing installed."
+        ) from None
+
+
 def self_update(screen: Screen, start: Path, to: str | None) -> Result:
     own = installed.version()
-    root = Instance.locate(start)
-    screen.begin("the published versions")
-    versions = published()
-    if not versions:
-        raise failed("No dp-instance version is published yet.")
-    newest = versions[-1]
-    if to is not None and to not in versions:
-        raise failed(f"dp-instance {to} isn't published. Published: {', '.join(versions)}.")
-    wanted: str | None = to or newest
-    what = None
-    if to is None and root is not None:
-        wanted, what = main_runner(releases_of(root), _main_record(root))
-    detail: dict[str, object] = {"installed": own, "newest": newest, "target": wanted}
-    screen.blank()
-    screen.labelled("Installed:", own or "a local copy, not a published version")
-    screen.labelled("Newest Published:", newest)
-    if to is not None:
-        screen.labelled("Asked For:", to)
-    elif what is not None and wanted is not None:
-        screen.labelled(f"Runs {what}:", wanted)
-    if wanted is None:
-        message: str | None = (
-            f"main records {what}, which no published dp-instance runs. Nothing installed. "
-            "`dp-instance self update --to <version>` installs a given version."
-        )
-    elif to is None and what is None and installed.at_least(own, wanted):
-        message = f"dp-instance {own} is the newest published version; nothing to install."
-    elif to is None and own == wanted:
-        message = (
-            f"dp-instance {own} is installed, and nothing newer runs {what}; nothing to install."
-        )
-    elif to is None and installed.at_least(own, wanted):
-        # The newest that runs the release is older, so this one doesn't run it.
-        message = (
-            f"dp-instance {own} doesn't run {what}, and self update never goes back. "
-            f"`dp-instance self update --to {wanted}` installs the one that does."
-        )
-    elif own == wanted:
+    text, origin, title = _manifest(screen, start, to)
+    tool = manifest.dp_instance_entry(text, origin)
+    detail: dict[str, object] = {"installed": own, "manifest": origin}
+    message: str | None = None
+    if tool is None:
+        raise failed(f"{title} names no dp-instance. Nothing installed.")
+    detail["target"] = tool.version
+    if tool.minimum and tool.version is not None and installed.at_least(own, tool.version):
+        message = f"dp-instance {own} runs it; nothing to install."
+    elif tool.version is not None and own == tool.version:
         message = f"dp-instance {own} is installed already; nothing to install."
-    else:
-        message = None
     if message is not None:
         screen.end()
         screen.blank()
         screen.note(message, "bold green")
         return Result("self update", NO_CHANGES, message, detail=detail)
-    assert wanted is not None
-    tag = manifest.tool_tag(wanted)
-    arguments = ["tool", "install", "--reinstall", manifest.install_spec(tag)]
-    again = manifest.install_command(tag)
+    wanted = tool.version or "at the commit it names"
+    screen.end()
+    screen.blank()
+    screen.print(Text(f"Installs dp-instance {wanted}, which {title} names."))
+    arguments = ["tool", "install", "--reinstall", tool.spec]
+    again = f'uv tool install --reinstall "{tool.spec}"'
     screen.begin("the install")
     if windows():
         log = Path(tempfile.gettempdir()) / "dp-instance-self-update.log"

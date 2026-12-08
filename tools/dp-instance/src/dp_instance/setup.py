@@ -10,8 +10,8 @@ Windows' long paths on, since a template's deepest file comes near 260 character
 checkout itself. A Managed Repository is the data engineers' to check out, so setup leaves it
 alone.
 
-Setup writes the map, `.dp-instance/repositories.json`, only on approval: a yes at a terminal,
-or `--auto-approve`. It never moves or deletes a repository.
+Setup writes the map, `.dp-instance/repositories.json`, and lists what it changes there; a map
+that already matches what it found is left as it is. It never moves or deletes a repository.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from pathlib import Path
 
 from rich.text import Text
 
-from . import gitops, synced
+from . import gitops, shared, synced
 from .instance import (
     COMPONENTS,
     INFRASTRUCTURE,
@@ -335,14 +335,14 @@ class Survey:
 
 
 def _show(screen: Screen, survey: Survey) -> None:
-    """Each checkout setup found, with its template and its repository; then each repository it
-    cloned or couldn't, each problem and the components listed."""
+    """Each checkout setup found, by its template, with its folder and its repository; then each
+    repository it cloned or couldn't, each problem and the components listed."""
     screen.section(
         "Repositories:",
         grouped(
-            (item.stored, fact)
+            (item.template, fact)
             for item in survey.repositories
-            for fact in (item.template, item.remote)
+            for fact in (f"Folder: {item.stored}", f"Repository: {item.remote}")
         ),
     )
     for url in survey.cloned:
@@ -383,25 +383,44 @@ def _refusal(survey: Survey, found: Found) -> Stop:
     )
 
 
-def _approve(screen: Screen, survey: Survey, auto_approve: bool) -> None:
-    """Approval to write the map as found: ``auto_approve``, or a yes at a terminal."""
-    if auto_approve:
-        return
-    if not screen.interactive:
-        raise Stop(
-            "decision",
-            "Review what setup found, then approve it to write the map: at a terminal, or with "
-            "--auto-approve.",
-            **survey.detail(),
-        )
-    asked = f"Write the repository map, {MAP_FILE.as_posix()}?"
-    if screen.choose([("y", "write"), ("n", "stop")], asked) != "y":
-        raise Stop("decision", "Nothing was written.", **survey.detail())
+def _changes(existing: Instance | None, key: str, repositories: list[Mapped]) -> list[str]:
+    """What writing the map setup found changes in the map here, a line each: `+` an entry added,
+    `-` one removed, `~` one changed. Every entry of the map counts, as a hand edit can map one
+    template twice."""
+    lines = []
+    if existing is not None and existing.key != key:
+        lines.append(f"~ Platform Instance Key {existing.key} → {key}")
+    before: dict[str, list[Mapped]] = {}
+    for item in existing.repositories if existing is not None else []:
+        before.setdefault(item.template, []).append(item)
+    after = {item.template: item for item in repositories}
+    for template in sorted(before.keys() | after.keys()):
+        olds, new = before.get(template, []), after.get(template)
+        if new is None:
+            lines.append(f"- {template}")
+        elif not olds:
+            lines.append(f"+ {template} {new.stored}")
+        elif len(olds) > 1:
+            lines.append(f"~ {template} mapped {len(olds)} times → once at {new.stored}")
+        else:
+            old = olds[0]
+            if old.stored != new.stored:
+                lines.append(f"~ {template} {old.stored} → {new.stored}")
+            if old.remote != new.remote:
+                lines.append(f"~ {template} {old.remote} → {new.remote}")
+    return lines
 
 
-def setup(
-    start: Path, screen: Screen, auto_approve: bool = False, repository: str | None = None
-) -> Result:
+def _deployed(instance: Instance) -> bool:
+    """Whether the instance is deployed: its configuration names its state account."""
+    try:
+        shared.location(instance)
+    except Stop:
+        return False
+    return True
+
+
+def setup(start: Path, screen: Screen, repository: str | None = None) -> Result:
     root = start.resolve()
     where = synced.provider(root)
     if where is not None:
@@ -437,8 +456,26 @@ def setup(
     _show(screen, survey)
     if survey.blocked or key is None:
         raise _refusal(survey, found)
-    _approve(screen, survey, auto_approve)
-    path = Instance(root, key, repositories).save()
-    screen.blank()
-    screen.labelled("Written:", str(path))
-    return Result("setup", NO_CHANGES, f"Wrote {MAP_FILE.as_posix()}.", survey.detail())
+    instance = Instance(root, key, repositories)
+    changes = _changes(existing, key, repositories)
+    if existing is not None and not changes:
+        message = "The map is as it was; nothing written."
+        screen.blank()
+        screen.note(message)
+    else:
+        if map_path(root) is not None and existing is None:
+            screen.blank()
+            screen.note("The map here isn't one this dp-instance reads; setup writes it again.")
+        screen.section("Changes to the map:", [Text(line) for line in changes])
+        instance.save()
+        message = f"Written: {MAP_FILE.as_posix()}"
+        screen.blank()
+        screen.note(message)
+    if _deployed(instance):
+        restores = (
+            "`dp-instance template-access setup` restores this workstation's template keys from "
+            "the vault."
+        )
+        screen.labelled("Next:", restores)
+        message = f"{message} Next: {restores}"
+    return Result("setup", NO_CHANGES, message, survey.detail())

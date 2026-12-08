@@ -19,8 +19,6 @@ from . import clock, installed
 from .outcome import Stop, failed
 
 SCHEMA_VERSION = 3
-# The runs whose manifest, once they complete, says what the instance runs.
-KINDS = ("prepare", "apply", "initial-deployment-init")
 # Windows refuses to replace a file another program has open, such as a reader of the record or
 # an antivirus scan of a file just written, and to open a file while it is being replaced. Either
 # passes within moments, so a file action is retried for about two seconds.
@@ -193,7 +191,7 @@ def runs_folder(state: Path) -> Path:
     return state / "runs"
 
 
-def records(state: Path, kinds: tuple[str, ...] | None = KINDS) -> list[Record]:
+def records(state: Path, kinds: tuple[str, ...] | None) -> list[Record]:
     """This workstation's runs of ``kinds``, or of every kind with None, newest first."""
     folder = runs_folder(state)
     if not folder.is_dir():

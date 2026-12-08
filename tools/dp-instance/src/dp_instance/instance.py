@@ -28,26 +28,14 @@ TEMPLATE_VERSION_FILE = Path(".dp-template/version")
 TEMPLATE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 # The `template-source.json` and `outputs aggregate` schemas this dp-instance reads.
 SOURCE_SCHEMAS = (1,)
-AGGREGATE_SCHEMAS = (3, 4)
+AGGREGATE_SCHEMAS = (4,)
 # The Client Infrastructure Repository's template.
 INFRASTRUCTURE = "data-platform-infrastructure"
 # The instance's list of its components, in the Client Infrastructure Repository.
 COMPONENTS = "config/infrastructure/components.json"
+# Infrastructure's source control settings, which say whether `main` needs a review.
 # The map's schema this dp-instance reads and writes.
 MAP_SCHEMA = 2
-# An SSH host alias address an older release's record may hold; the group is the repository path.
-ALIASED = re.compile(r"git@(?!github\.com:)[A-Za-z0-9][A-Za-z0-9.-]*:(.+)")
-
-
-def plain_address(url: str) -> str:
-    """A record's template address as its plain GitHub address.
-
-    A record an older release wrote may name the instance's SSH host alias, `git@<alias>:<path>`.
-    It is read as `https://github.com/<path>`, which template access sends through the instance's
-    key.
-    """
-    match = ALIASED.fullmatch(url)
-    return f"https://github.com/{match.group(1)}" if match else url
 
 
 @dataclass(frozen=True)
@@ -57,11 +45,9 @@ class SourceRecord:
 
     template: str
     repository: str
-    # Its template's plain GitHub address (`plain_address`).
+    # Its template's plain GitHub address.
     clone_url: str
     channel: str
-    # Held only by a record an older release wrote; `status` shows it.
-    version: str | None
     commit: str
     platform_version: str | None = None
 
@@ -93,9 +79,8 @@ class SourceRecord:
             return cls(
                 data["template_repository_key"],
                 data["repository"],
-                plain_address(data["clone_url"]),
+                data["clone_url"],
                 data["channel"],
-                data.get("version"),
                 data["commit"],
                 platform_version,
             )
@@ -116,9 +101,8 @@ class SourceRecord:
         return gitops.counterpart_url(self.clone_url, development=True)
 
     def describe(self) -> str:
-        at = f"Template Version {self.version}" if self.version else f"commit {self.commit[:12]}"
         platform = f", Platform {self.platform_version}" if self.platform_version else ""
-        return f"{self.repository} {at}{platform}"
+        return f"{self.repository} commit {self.commit[:12]}{platform}"
 
 
 def listed_components(copies: Mapping[str, Path]) -> frozenset[str]:

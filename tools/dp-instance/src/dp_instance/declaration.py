@@ -22,8 +22,8 @@ from .outcome import UNREAD, Stop, failed
 if TYPE_CHECKING:
     from .components import Cli
 
-# The contract numbers this dp-instance runs and upgrades from, kept as data in `contract.json`
-# so the Command Center reads them from the commit a candidate names.
+# The contract number this dp-instance runs, kept as data in `contract.json` so the Command
+# Center reads it from the commit a candidate names.
 CONTRACT = json.loads(
     resources.files(__package__).joinpath("contract.json").read_text(encoding="utf-8")
 )

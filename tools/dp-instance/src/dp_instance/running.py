@@ -3,13 +3,13 @@ doesn't, which is merged and not applied.
 
 A component's applied commit, in the Component Outputs, holds the template source record of the
 release it was applied from, and `main` holds the commits merged since. Components at different
-releases, as while an upgrade is part applied, name each release. Nothing here stops a command:
-what can't be read is said.
+releases, as while an upgrade is part applied, name the oldest and, as where it is going, the
+newest. Nothing here stops a command: what can't be read is said.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +20,7 @@ from .instance import INFRASTRUCTURE, Instance, SourceRecord, listed_components
 from .manifest import Manifest, Releases
 from .outcome import Stop
 from .screen import grouped
+from .shared import Stored
 from .targets import Release
 
 NOT_APPLIED = "Platform not applied yet"
@@ -29,31 +30,32 @@ UNKNOWN = "Platform unknown"
 def reader(
     instance: Instance,
     releases: Releases,
-    recorded: dict[str, SourceRecord],
-    given: Iterable[Manifest] = (),
+    recorded: Mapping[str, SourceRecord],
+    stored: Callable[[], list[Stored]],
 ) -> Manifest | None:
-    """The release whose commands read the Component Outputs: the one the records hold, else, as
-    while `main` holds part of an upgrade or commits no manifest here names, the first of ``given``,
-    this workstation's candidates and the published releases, newest first, that names every mapped
-    repository, or failing that Infrastructure's; None when nothing reads them."""
-    given = tuple(given)
+    """The release whose commands read the Component Outputs: the manifest `main` is on, else, as
+    while `main` holds part of an upgrade, the first of the stored manifests and the published
+    releases, newest first, that names every mapped repository, or failing that Infrastructure's;
+    None when nothing reads them, as when the release `main` is on can't be read."""
     try:
-        return targets.manifest_of(instance, releases, recorded, given=given)
-    except Stop as stop:
-        if stop.detail.get("reason") != "mixed":
-            return None
+        found = targets.on_main(releases, recorded, stored)
+    except Stop:
+        return None
+    if found is not None:
+        return found
+    released = all(releases.released(key, item.commit) for key, item in recorded.items())
+    known = [] if released else [entry.manifest for entry in reversed(stored())]
     try:
-        known = [*given, *targets.saved_candidates(instance)]
-        for version, _ in releases.documents():
+        for version in reversed(releases.published()):
             if releases.unread(version) is None:
                 known.append(releases.manifest(version))
     except Stop:
         pass
     wanted = set(instance.components)
     for needed in (wanted, wanted & {INFRASTRUCTURE}):
-        for found in known:
-            if needed and needed <= found.sources.keys():
-                return found
+        for manifest in known:
+            if needed and needed <= manifest.sources.keys():
+                return manifest
     return None
 
 
@@ -63,10 +65,10 @@ def said(
     manifest: Manifest | None,
     outputs: applied.Outputs,
     copies: Mapping[str, Path],
-    given: Iterable[Manifest] = (),
+    stored: Callable[[], list[Stored]],
 ) -> str:
     """What the platform runs. ``manifest`` is the release whose commands read the outputs, and
-    ``copies`` hold the applied commits; ``given`` are Candidate Manifests no run here ran."""
+    ``copies`` hold the applied commits."""
     if manifest is None or outputs.found is None:
         return UNKNOWN
     try:
@@ -75,7 +77,7 @@ def said(
             return UNKNOWN
         if not recorded:
             return NOT_APPLIED
-        found = _releases(instance, releases, recorded, tuple(given))
+        found = _releases(releases, recorded, stored)
     except Stop:
         return UNKNOWN
     return targets.named(*found) if found else UNKNOWN
@@ -83,8 +85,9 @@ def said(
 
 def works_on(doing: str, release: str, runs: str) -> str:
     """What a command works on, as its header's last line says it, with the release it goes to
-    when that isn't what the platform runs."""
-    return doing if release == runs else f"{doing}, {release}"
+    when the line above doesn't end with it."""
+    going = targets.UPGRADING + release.removeprefix("Platform ")
+    return doing if runs == release or runs.endswith(going) else f"{doing}, {release}"
 
 
 @dataclass(frozen=True)
@@ -133,23 +136,56 @@ def _recorded(
     return None if None in read.values() else recorded
 
 
-def _releases(
+def applied_versions(
     instance: Instance,
+    manifest: Manifest,
+    found: dict,
+    copies: Mapping[str, Path],
+    mains: Mapping[str, str],
+) -> dict[str, tuple[str | None, str | None]]:
+    """For each component whose applied commit isn't known to be its repository's `main`, the
+    Platform Version its template source record names at that commit, then at `main`.
+
+    The first is None when it can't be read, as when the record names none, the commit isn't in
+    its copy or no repository here is mapped to it. A component no walk has applied isn't among
+    them.
+    """
+    versions: dict[str, tuple[str | None, str | None]] = {}
+    for item in _each(instance, manifest, found):
+        if item.read and item.commit is None:
+            continue
+        copy = copies.get(item.template or "")
+        if copy is None or item.commit is None:
+            versions[item.key] = (None, None)
+            continue
+        if item.commit == mains[item.template or ""]:
+            continue
+        held = SourceRecord.read(copy, item.commit) if places.has(copy, item.commit) else None
+        main = SourceRecord.read(copy)
+        versions[item.key] = (
+            held.platform_version if held is not None else None,
+            main.platform_version if main is not None else None,
+        )
+    return versions
+
+
+def _releases(
     releases: Releases,
     recorded: set[tuple[str, SourceRecord]],
-    given: tuple[Manifest, ...],
+    stored: Callable[[], list[Stored]],
 ) -> set[Release]:
     """The releases the records are from: the one they all name, else the fewest that name each,
     a candidate nothing names by its record's version. Empty when a record names none."""
     each = dict(recorded)
     if len(each) == len(recorded):
-        whole = targets.standing(instance, releases, each, given=given)
-        if whole.version or whole.manifest is not None:
-            return {found} if (found := whole.release) else set()
+        whole = targets.on_main(releases, each, stored)
+        if whole is not None:
+            return {targets.release_named(whole)}
+    unreleased = any(not releases.released(key, item.commit) for key, item in recorded)
     known = [
         *(
-            (targets.release_named(item), item.sources)
-            for item in (*given, *targets.saved_candidates(instance))
+            (targets.release_named(entry.manifest), entry.manifest.sources)
+            for entry in (stored() if unreleased else [])
         ),
         *(
             (Release(version), document.get("sources"))
@@ -185,6 +221,9 @@ def _names(sources: object, item: tuple[str, SourceRecord]) -> bool:
 # What is merged and not applied ------------------------------------------------------------
 
 MERGED = "Merged, not applied:"
+# Why no repository's merged commits are known.
+NOT_READ = "the Component Outputs weren't read"
+NONE_APPLIED = "nothing is applied yet"
 
 
 @dataclass(frozen=True)
@@ -195,12 +234,20 @@ class Merged:
 
     commits: tuple[dict[str, str], ...] = ()
     unknown: tuple[dict[str, str], ...] = ()
+    # Why no repository's commits are known, as when the Component Outputs weren't read.
+    unread: str | None = None
 
     def describe(self) -> dict:
         return {
             "merged_not_applied": list(self.commits),
             "merged_unknown": list(self.unknown),
         }
+
+    def without(self, commits: Collection[str]) -> Merged:
+        """What of it isn't one of ``commits``."""
+        return Merged(
+            tuple(item for item in self.commits if item["commit"] not in commits), self.unknown
+        )
 
     def lines(self) -> list[Text]:
         """The list as every command and pull request shows it under `MERGED`."""
@@ -210,10 +257,6 @@ class Merged:
                 *((item["repository"], item["message"]) for item in self.unknown),
             ]
         )
-
-
-# Nothing merged that isn't applied.
-NOTHING = Merged()
 
 
 def _listed(copies: Mapping[str, Path]) -> frozenset[str]:
@@ -232,13 +275,13 @@ def merged(
     copies: Mapping[str, Path],
     mains: Mapping[str, str],
 ) -> Merged:
-    """What ``mains``, each repository's `main`, hold that the platform hasn't applied; empty when
-    the Component Outputs weren't read or nothing is applied yet, as the header says."""
+    """What ``mains``, each repository's `main`, hold that the platform hasn't applied; empty, with
+    why, when the Component Outputs weren't read or nothing is applied yet, as the header says."""
     if manifest is None or outputs.found is None:
-        return NOTHING
+        return Merged(unread=NOT_READ)
     each = _each(instance, manifest, outputs.found)
     if not any(item.commit for item in each):
-        return NOTHING
+        return Merged(unread=NONE_APPLIED)
     listed = _listed(copies)
     commits: list[dict[str, str]] = []
     unknown: list[dict[str, str]] = []
@@ -272,34 +315,6 @@ def _since(key: str, copy: Path, own: list[_Applied], main: str) -> list[dict[st
     return [{"repository": key, "commit": commit, "subject": said} for commit, said in found]
 
 
-def holding(
-    instance: Instance,
-    manifest: Manifest | None,
-    outputs: applied.Outputs,
-    copies: Mapping[str, Path],
-    commits: Mapping[str, tuple[str, str]],
-) -> dict[str, list[bool]]:
-    """For each of ``commits``, by its name, a `(repository, commit)`, whether each of the
-    repository's components' applied commits holds it; none when that can't be read."""
-    if manifest is None or outputs.found is None:
-        return {}
-    each = _each(instance, manifest, outputs.found)
-    listed = _listed(copies)
-    found = {}
-    for name, (key, commit) in commits.items():
-        repository = manifest.repository(key)
-        keys = {component.key for component in repository.components} if repository else set()
-        own = [item for item in each if item.key in keys and (not listed or item.key in listed)]
-        found[name] = [
-            item.commit is not None
-            and key in copies
-            and places.has(copies[key], item.commit)
-            and gitops.reaches(copies[key], item.commit, commit)
-            for item in own
-        ]
-    return found
-
-
 def left(
     instance: Instance,
     manifest: Manifest | None,
@@ -323,24 +338,3 @@ def left(
     told = {item["repository"] for item in (*merged.commits, *merged.unknown)}
     told -= {item.template for item in current}
     return [item.key for item in each if item not in current and item.template not in told]
-
-
-def behind(copies: Mapping[str, Path], commits: Mapping[str, str], mains: Mapping[str, str]) -> int:
-    """How many commits of `main` a change doesn't hold, in the repositories ``commits`` name."""
-    return sum(
-        len(gitops.first_parents(copies[key], commit, mains[key]))
-        for key, commit in commits.items()
-        if key in copies
-    )
-
-
-def rebuilds(local: bool) -> str:
-    """The command that rebuilds a change on the latest `main`: the local change, or the open
-    one."""
-    return "dp-instance prepare" if local else "dp-instance prepare --update-open"
-
-
-def behind_said(count: int, local: bool) -> str:
-    """The lines saying that a change doesn't hold ``count`` commits of `main`."""
-    commits, them = ("commit", "it") if count == 1 else ("commits", "them")
-    return f"main has {count} {commits} this change doesn't.\n{rebuilds(local)} brings {them} in."

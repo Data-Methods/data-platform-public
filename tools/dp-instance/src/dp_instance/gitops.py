@@ -13,7 +13,7 @@ import shutil
 import stat
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,6 +21,9 @@ from . import processes, transient
 from .outcome import Stop, failed
 
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
+# A branch's name as dp-instance takes one: never an option, and a name Git takes as a branch's,
+# never one with `..`, `//`, `/.` or a `.lock` part, or that ends in `/` or `.`.
+BRANCH = re.compile(r"(?!.*(?:\.\.|//|/\.|\.lock(?:/|$)|[/.]$))[A-Za-z0-9][A-Za-z0-9._/-]*")
 DEVELOPMENT_SUFFIX = "-dev"
 # The first Git version that reads configuration from `GIT_CONFIG_COUNT` in its environment.
 CONFIGURATION_ENVIRONMENT = (2, 31)
@@ -139,32 +142,6 @@ def incomplete(path: Path) -> str | None:
     return None
 
 
-def uncommitted(path: Path, *, untracked: bool = False) -> list[str]:
-    """The tracked files in a checkout with uncommitted changes, staged or not, and with
-    ``untracked`` also the files Git neither tracks nor ignores."""
-    shown = "all" if untracked else "no"
-    entries = iter(
-        git("status", "--porcelain=v1", "-z", f"--untracked-files={shown}", cwd=path).stdout.split(
-            "\0"
-        )
-    )
-    files = []
-    for entry in entries:
-        if not entry:
-            continue
-        files.append(entry[3:])
-        # A rename's or copy's entry is followed by its old path.
-        if entry[0] in "RC":
-            next(entries, None)
-    return files
-
-
-def untracked(path: Path) -> list[str]:
-    """The files in a checkout Git doesn't track and doesn't ignore."""
-    found = git("ls-files", "--others", "--exclude-standard", "-z", cwd=path).stdout
-    return [name for name in found.split("\0") if name]
-
-
 def branch(path: Path) -> str | None:
     """The checked-out branch, or None when detached."""
     found = git("symbolic-ref", "--quiet", "--short", "HEAD", cwd=path, check=False)
@@ -175,6 +152,14 @@ def origin(path: Path) -> str | None:
     """The stored origin URL, not one a workstation's `insteadOf` rule rewrites."""
     found = git("config", "--get", "remote.origin.url", cwd=path, check=False)
     return (found.stdout.strip() or None) if found.ok else None
+
+
+def author_email(path: Path) -> str | None:
+    """The email Git authors a commit with here, from its configuration or environment; None
+    when it has none."""
+    found = git("var", "GIT_AUTHOR_IDENT", cwd=path, check=False)
+    email = re.search(r"<([^>]*)>", found.stdout) if found.ok else None
+    return (email.group(1).strip() or None) if email else None
 
 
 def show(path: Path, revision: str, file: str) -> str | None:
@@ -229,8 +214,9 @@ def patches(path: Path, commits: Sequence[str]) -> dict[str, str]:
     return {commit: _patch(lines) for commit, lines in diffs.items()}
 
 
-def unmerged(path: Path, upstream: str, head: str) -> list[str]:
-    """The commits of ``head`` that ``upstream`` lacks, oldest first, leaving out merge commits.
+def unmerged(path: Path, upstream: str, head: str, skip: Collection[str] = ()) -> list[str]:
+    """The commits of ``head`` that ``upstream`` lacks, oldest first, leaving out merge commits
+    and those of ``skip``, which count as absent.
 
     It drops commits ``upstream`` already holds some other way: every commit up to the newest at
     which ``upstream`` holds every file they touch, as a squash merge leaves them; one whose exact
@@ -238,7 +224,7 @@ def unmerged(path: Path, upstream: str, head: str) -> list[str]:
     whose every file it holds as the commit leaves it. A commit that touches a file an earlier one
     kept touches goes with it, since it may undo it.
     """
-    listed = commits(path, upstream, head)
+    listed = [commit for commit in commits(path, upstream, head) if commit not in skip]
     if not listed:
         return []
     touched = {commit: files_of(path, commit) for commit in listed}
@@ -301,47 +287,6 @@ def only_in_merges(path: Path, main: str, head: str, change: str) -> list[tuple[
     return found
 
 
-# What Git keeps while an operation is under way in a checkout, by the operation.
-UNDER_WAY = {
-    "rebase-merge": "a rebase",
-    "rebase-apply/rebasing": "a rebase",
-    "rebase-apply/applying": "a git am",
-    "MERGE_HEAD": "a merge",
-    "CHERRY_PICK_HEAD": "a cherry-pick",
-    "REVERT_HEAD": "a revert",
-    "sequencer": "a cherry-pick or a revert",
-}
-
-
-def under_way(path: Path) -> str | None:
-    """The operation a checkout is in the middle of, as `a rebase`, or None."""
-    for name, operation in UNDER_WAY.items():
-        kept = git("rev-parse", "--git-path", name, cwd=path).stdout.strip()
-        if (path / kept).exists():
-            return operation
-    return None
-
-
-def file_counts(path: Path, base: str, commit: str) -> dict[str, int]:
-    """How many files ``commit`` adds, changes and removes since ``base``; a moved file is one
-    added and one removed."""
-    listed = git("diff", "--name-status", "--no-renames", "-z", base, commit, cwd=path).stdout
-    letters = listed.split("\0")[::2]
-    added, removed = letters.count("A"), letters.count("D")
-    changed = sum(1 for letter in letters if letter) - added - removed
-    return {"added": added, "changed": changed, "removed": removed}
-
-
-def counts_said(counts: dict[str, int]) -> str:
-    """File counts as a line says them, without the zeros: `22 files added, 71 changed`."""
-    found = [(counts[key], key) for key in ("added", "changed", "removed") if counts[key]]
-    if not found:
-        return "no files changed"
-    (first, key), *rest = found
-    noun = "file" if first == 1 else "files"
-    return ", ".join([f"{first} {noun} {key}", *(f"{number} {words}" for number, words in rest)])
-
-
 def files_of(path: Path, commit: str) -> set[str]:
     """Each file a commit changes."""
     listed = git(
@@ -361,6 +306,14 @@ def branches(copies: Mapping[str, Path], branch: str) -> dict[str, str]:
     return found
 
 
+def remote_branches(path: Path, prefix: str) -> list[str]:
+    """Each branch of the copy's origin, as last fetched, whose name starts with ``prefix``."""
+    listed = git(
+        "for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin/", cwd=path
+    ).stdout
+    return [name for name in listed.split("\n") if name.startswith(prefix)]
+
+
 def first_parents(path: Path, base: str, head: str) -> list[tuple[str, str]]:
     """The commits ``head`` has that ``base`` doesn't, oldest first, a merge as one; each with its
     subject."""
@@ -368,18 +321,6 @@ def first_parents(path: Path, base: str, head: str) -> list[tuple[str, str]]:
         "log", "--first-parent", "--reverse", "--format=%H %s", f"{base}..{head}", cwd=path
     ).stdout
     return [(line[:40], line[41:]) for line in listed.split("\n") if line]
-
-
-def run_branch(change: str) -> str:
-    """The branch a run's change names, as the components name it: `Platform 2026.3` is
-    `platform-2026.3`."""
-    return re.sub(r"[^a-z0-9.]+", "-", change.lower()).strip("-.")
-
-
-def blob(path: Path, revision: str, file: str) -> bytes | None:
-    """A file's bytes at a revision, exactly as committed, or None when either is missing
-    locally."""
-    return processes.output("git", "cat-file", "blob", f"{revision}:{file}", cwd=path)
 
 
 def remote_refs(url: str, *patterns: str) -> dict[str, str]:

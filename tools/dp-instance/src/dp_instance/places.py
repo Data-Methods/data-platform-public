@@ -1,11 +1,14 @@
 """dp-instance's own folders for each Component Repository: your checkout is only an input.
 
-    .dp-instance/prepare/<hash>/    the change's branch, which `prepare` builds
-    .dp-instance/plan/<hash>/       what `plan` plans: the local change, the open
-                                    change's branch, or `origin/main`
-    .dp-instance/apply/<hash>/      `origin/main`, which `apply` runs and `status` reads under
-                                    the run lock
-    .dp-instance/src/<hash>/        the repository's template source at an upgrade's target
+    .dp-instance/prepare/<hash>/    what `prepare` builds: its branch in each repository it
+                                    changes, `main` in the others
+    .dp-instance/plan/<hash>/       what `plan` plans: `main`, a branch, or what `plan --to` and
+                                    `plan --source` build, which nothing pushes
+    .dp-instance/apply/<hash>/      `origin/main`, which `apply` runs and `status`, `secret` and
+                                    `component init` read
+    .dp-instance/src/<hash>/        the repository's template source at a target, in a folder
+                                    of the run's own, which `prepare` and `plan` fetch and
+                                    remove as they end
     .dp-instance/preflight/<hash>/  `origin/main`, which `preflight` checks; under another hash,
                                     the template source `preflight --to` runs from, kept apart
                                     from `src/`, which a running prepare owns
@@ -19,10 +22,10 @@ providers and the engine's machine-local files, stays.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-from . import generated, gitops, transient
+from . import clock, gitops, transient
 from .instance import Instance, Mapped, SourceRecord
 from .outcome import failed
 
@@ -32,9 +35,11 @@ APPLY = "apply"
 SOURCE = "src"
 PREFLIGHT = "preflight"
 OWN = (PREPARE, PLAN, APPLY, SOURCE, PREFLIGHT)
-# What an earlier dp-instance kept, for its drift check and the version `self update --to`
-# pinned, which `tidy` removes.
-RETIRED = ("applied", "drift-times.json", "pinned.json")
+# What earlier dp-instance versions built and nothing reads.
+RETIRED = ("unmerged",)
+# A run removes its template sources as it ends; those a stopped process left go once older
+# than any prepare or plan runs, so a running one's are never removed.
+SOURCE_SECONDS = 24 * 3600
 # The checkout's Git configuration a copy carries: identity, sign-in, GitHub access, signing,
 # includes and Windows long paths.
 CARRIED = (
@@ -160,7 +165,10 @@ def main_of(instance: Instance, mapped: Mapped, kind: str = APPLY) -> str:
         "rev-parse", "--verify", "--quiet", "refs/heads/main", cwd=mapped.path, check=False
     )
     if not local.ok:
-        raise failed(f"{mapped.stored} has no main, on GitHub or in its checkout, to apply.")
+        raise failed(
+            f"{mapped.stored} has no main, on GitHub or in its checkout. Commit the component's "
+            "configuration on main in its checkout, then run the command again. Nothing has changed."
+        )
     gitops.git("fetch", "--quiet", str(mapped.path), "main", cwd=folder)
     return local.stdout.strip()
 
@@ -200,7 +208,7 @@ def preflight_source(instance: Instance, repository: str) -> Path:
     return instance.own(PREFLIGHT, f"{repository}/{SOURCE}")
 
 
-def records(copies: dict[str, Path]) -> dict[str, SourceRecord]:
+def records(copies: Mapping[str, Path]) -> dict[str, SourceRecord]:
     """Each copy's template source record."""
     found = {}
     for key, copy in copies.items():
@@ -211,66 +219,54 @@ def records(copies: dict[str, Path]) -> dict[str, SourceRecord]:
     return found
 
 
-def tidy(instance: Instance, say: Callable[[str], None]) -> None:
-    """Remove every folder of dp-instance's own that nothing uses, such as a repository's the map
-    no longer holds.
+def source(instance: Instance, run: str, repository: str) -> Path:
+    """The repository's template source at a run's target: a folder of that run's own, as deep
+    as the copies, since prepare and plan take no run lock."""
+    return instance.own(SOURCE, f"{run}/{repository}")
 
-    What an earlier dp-instance kept for its drift check is named first, as it can take a while
-    to remove. What Windows holds open is removed next time.
+
+def tidy(instance: Instance) -> None:
+    """Remove every folder of dp-instance's own that nothing uses: a repository's the map no
+    longer holds, each template source a stopped process left and what earlier dp-instance
+    versions built.
+
+    What Windows holds open is removed next time.
     """
-    kept = {
-        found.name
-        for key in instance.components
-        for found in (instance.own(APPLY, key), preflight_source(instance, key))
-    }
-    found = [instance.state / name for name in RETIRED]
-    for item in found:
-        if item.is_dir():
-            say(
-                f"Removing {instance.state.name}/{item.name}/, which an earlier dp-instance kept and "
-                "nothing reads."
-            )
+    copies = {instance.own(APPLY, key).name for key in instance.components}
+    found: list[Path] = [folder for name in RETIRED if (folder := instance.state / name).exists()]
     for kind in OWN:
         folder = instance.state / kind
         if folder.is_dir():
-            found += [item for item in folder.iterdir() if item.name not in kept]
+            found += [
+                item
+                for item in folder.iterdir()
+                if (_stale(item) if kind == SOURCE else item.name not in copies)
+            ]
     for item in found:
-        try:
-            if item.is_file():
-                item.unlink()
-            else:
-                gitops.remove(item)
-        except OSError:
-            continue
+        _remove(item)
 
 
-def edits(
-    instance: Instance,
-    commits: dict[str, str],
-    branch: str | None = None,
-    local: Mapping[str, str] | None = None,
-) -> dict[str, tuple[list[str], int]]:
-    """Each Component Repository whose checkout has uncommitted files or commits GitHub's `main`
-    lacks, with those files and how many commits.
+def _stale(source: Path) -> bool:
+    """Whether a run's template sources are older than any prepare or plan runs; one already
+    removed, as by the run that fetched them, isn't."""
+    try:
+        return clock.now() - source.stat().st_mtime >= SOURCE_SECONDS
+    except FileNotFoundError:
+        return False
 
-    Commits are counted by the rule `prepare` takes them by, leaving out those an upgrade
-    generated, and those that the open change's branch, ``branch``, or the local change, whose
-    commits ``local`` names, already holds, a squash-merged branch's included.
-    """
-    found = {}
-    for key, item in instance.components.items():
-        files = gitops.uncommitted(item.path, untracked=True)
-        ahead = 0
-        if key in commits:
-            copy = instance.own(APPLY, key)
-            gitops.git("fetch", "--quiet", str(item.path), "HEAD", cwd=copy)
-            on_github = gitops.branches({key: copy}, branch) if branch else {}
-            holders = [held[key] for held in (on_github, local or {}) if key in held]
-            taken = gitops.commits(copy, commits[key], "FETCH_HEAD")
-            for holder in holders or [commits[key]]:
-                lacks = gitops.unmerged(copy, holder, "FETCH_HEAD")
-                taken = [commit for commit in taken if commit in lacks]
-            ahead = len(generated.yours(copy, taken, commits[key], "FETCH_HEAD"))
-        if files or ahead:
-            found[key] = (files, ahead)
-    return found
+
+def remove_sources(folders: Iterable[Path]) -> None:
+    """Remove the template sources a run fetched, as it ends."""
+    for folder in folders:
+        if folder.exists():
+            _remove(folder)
+
+
+def _remove(item: Path) -> None:
+    try:
+        if item.is_file():
+            item.unlink()
+        else:
+            gitops.remove(item)
+    except OSError:
+        pass  # what Windows holds open goes next time

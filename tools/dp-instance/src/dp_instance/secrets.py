@@ -51,13 +51,7 @@ def holders(session: Session, operation: str) -> tuple[list[Holder], record.Reco
     """
     with session.screen.busy("Fetching each repository"):
         _, copies = places.mains(session.instance)
-    manifest = targets.manifest_of(
-        session.instance,
-        session.releases,
-        places.records(copies),
-        given=tuple(session.candidates()),
-    )
-    targets.refuse_older(manifest, session.releases)
+    manifest = targets.manifest_of(session.releases, places.records(copies), session.stored)
     targets.refuse_below(manifest)
     run = record.Record.new(
         record.runs_folder(session.instance.state),

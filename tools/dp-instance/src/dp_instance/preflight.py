@@ -1,7 +1,8 @@
 """`dp-instance preflight`: each component's own checks of this workstation, read only.
 
-It runs every component's preflight at once, from `main`'s code or, with `--to` or a candidate,
-from the target's templates, against its own copies of `origin/main` in `.dp-instance/preflight/`.
+It runs every component's preflight at once, from `main`'s code or, with `--to` or `--source`, from
+the target's templates, against its own copies of `origin/main` in
+`.dp-instance/preflight/`.
 It holds no run lock and works signed out and before the state account exists; each preflight
 says what it needs. It writes only its own run record. `initial-deployment plan` runs
 Infrastructure's the same way, from the new checkout, before it plans.
@@ -10,7 +11,7 @@ Infrastructure's the same way, from the new checkout, before it plans.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -312,9 +313,18 @@ class Preflights:
     def walk(self) -> Result:
         screen, instance = self.screen, self.session.instance
         # It reads no Component Outputs, so it can check a workstation that can't reach them.
-        checks_of = "the target's templates" if self.record.data.get("target") else "main"
+        title = targets.title(self.manifest)
+        code = (
+            f"the templates of {title}"
+            if self.record.data.get("target")
+            else f"main's code ({title})"
+        )
         screen.header(
-            instance.key, works_on=f"Checking {checks_of}, {targets.title(self.manifest)}"
+            instance.key,
+            works_on=(
+                "Running each component's checks of this workstation, its sign-in and its access, "
+                f"with {code}"
+            ),
         )
         screen.run_record(self.relative(self.record.folder) + "/")
         unlisted = sorted(
@@ -365,26 +375,37 @@ class Preflights:
         )
 
 
-def preflight(session: Session, version: str | None, file: str | None) -> Result:
+def preflight(
+    session: Session,
+    to: str | None,
+    sources: Mapping[str, str] | None = None,
+) -> Result:
     """Every component's preflight, from `main`'s code or a target's, without the run lock or the
     shared state.
     """
     instance = session.instance
     # A target is read first: one this dp-instance can't read stops before anything is fetched.
-    aimed = targets.target(session.releases, version, file) if version or file else None
+    aimed = targets.target(session.releases, to) if to else None
     _, copies = places.mains(instance, places.PREFLIGHT)
+    if sources:
+        # Sources are taken on the manifest `main` is on.
+        recorded = places.records(copies)
+        on = targets.manifest_of(session.releases, recorded, session.stored)
+        aimed = template_sources.on_sources(instance, on, recorded, sources)
     if aimed is None:
-        manifest = targets.manifest_of(instance, session.releases, places.records(copies))
-        targets.refuse_older(manifest, session.releases)
+        manifest = targets.manifest_of(session.releases, places.records(copies), session.stored)
         targets.refuse_below(manifest)
         channel, target, option = None, None, ""
         goal = f"preflight: every component's preflight, from Platform {manifest.platform_version}'s main"
     else:
         manifest, channel = aimed
         target, version = targets.label(manifest), manifest.platform_version
-        candidate = "candidate " if channel == "canary" else ""
-        option = f" --candidate {file}" if file else f" --to {version}"
-        goal = f"preflight: every component's preflight, from {candidate}Platform {version}'s templates"
+        release = f"{'candidate ' if channel == 'canary' else ''}Platform {version}"
+        option = f" --to {to}"
+        if sources:
+            release = targets.title(manifest)
+            option = "".join(f" --source {template}={ref}" for template, ref in sources.items())
+        goal = f"preflight: every component's preflight, from {release}'s templates"
     record = Record.new(
         runs_folder(instance.state),
         "preflight",

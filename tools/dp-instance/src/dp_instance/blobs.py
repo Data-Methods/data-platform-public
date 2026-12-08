@@ -281,19 +281,6 @@ class Container:
             if error.code != "ContainerAlreadyExists":
                 raise
 
-    def names(self, prefix: str) -> list[str]:
-        """The names of the blobs that start with ``prefix``."""
-        found, marker = [], ""
-        while True:
-            query = {"restype": "container", "comp": "list", "prefix": prefix}
-            if marker:
-                query["marker"] = marker
-            listing = ElementTree.fromstring(self.request("GET", query=query).body)
-            found += [item.findtext("Name", "") for item in listing.iter("Blob")]
-            marker = listing.findtext("NextMarker") or ""
-            if not marker:
-                return found
-
     # Blobs -----------------------------------------------------------------------------
 
     def get(self, blob: str) -> Response | None:

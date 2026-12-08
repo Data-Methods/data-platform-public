@@ -54,13 +54,8 @@ UV_HINT = "hint: "
 AZURE_TOKEN_CACHE = "does not exist in msal token cache"
 AZ_LOGIN = "az login"
 # Result reasons dp-instance acts on: wrong usage (`USAGE`), and a secret the component doesn't
-# declare. Code that writes no result, such as an older release's, signals wrong usage by exit
-# code.
+# declare.
 NOT_MINE = "not-mine"
-USAGE_CODE = 2
-# The status an older release's code (contract number 1) gives a command that needs a sign-in
-# renewed, naming the sign-in command in `sign_in`.
-OLDER_SIGN_IN = "sign-in"
 # Commands that only read, so one the token cache failed is safe to run once more.
 READS = (("steps",), ("outputs", "aggregate"), ("repo", "adoption"), ("preflight",), ("plan",))
 # Checked before each call while the command holds the run lock.
@@ -323,9 +318,8 @@ class Call:
 
     Its status is its result's own, whatever its exit code; a sign-in to renew is an `error`
     whose `waiting` names the command. A command that wrote no result, such as `steps --json`,
-    is `done` at exit code 0, `usage` at the exit code an older release's code gives a command it
-    lacks, and otherwise `failed`. `temporary` is the kind of temporary failure a failed result
-    names, after the engine's own retries.
+    is `done` at exit code 0, and otherwise `failed`. `temporary` is the kind of temporary failure
+    a failed result names, after the engine's own retries.
     """
 
     status: str
@@ -549,13 +543,9 @@ class Cli:
         if result is not None and result.get("status") in EXIT_CODES:
             status = result["status"]
         else:
-            status = USAGE if code == USAGE_CODE else ("done" if code == 0 else "failed")
+            status = "done" if code == 0 else "failed"
         call = Call(status, code, result, events, human, "".join(raw), time.monotonic() - started)
         call.waiting = (result or {}).get("waiting") or {}
-        if result is not None and result.get("status") == OLDER_SIGN_IN:
-            # How an older release's code asks for a sign-in to renew.
-            call.status = ERROR
-            call.waiting = {"command": (result.get("sign_in") or {}).get("command")}
         return call, not emitted and file_in_use_before_start(code, human)
 
     def label(self, arguments: Sequence[str]) -> str:

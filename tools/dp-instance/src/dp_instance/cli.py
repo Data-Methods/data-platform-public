@@ -1,34 +1,36 @@
-"""The `dp-instance` command line.
+"""Deploy, upgrade and operate one Platform Instance from this workstation.
 
-    dp-instance [status]                    where the instance stands, planning nothing
-    dp-instance setup [--repository URL]    clone what's missing and map the Component Repositories
-    dp-instance preflight [--to VERSION]    each component's own checks of this workstation
-    dp-instance prepare [--to VERSION]      write your edits, or a Platform Version, into a change here,
-        [--and-open | --update-open]        and open its pull requests, or add your commits to the open change
-    dp-instance plan --local|--open|--main  plan the local change, the open change or main, read only:
-        [--step NAME]                       every step, or the one named, and with --open
-        [--update-pull-requests]            into its pull requests
-    dp-instance apply                       plan every step, ask, and apply main as merged on GitHub
-    dp-instance initial-deployment init     get the Infrastructure template into a new checkout here,
-        --repository URL                    named after the instance's empty repository
-        [--to VERSION] [--instance KEY]
-    dp-instance initial-deployment plan|apply
-                                            plan, or apply, what the Terraform state account needs,
-                                            then what the instance needs once, through main's push
-    dp-instance component init TEMPLATE --repository URL
-                                            get a joining component's template beside the others,
-                                            list it and map it
-    dp-instance unlock RUN                  clear the run lock the named run holds
-    dp-instance template-access setup|check
-    dp-instance secret list|set|reload|rotate
-    dp-instance self update [--to VERSION]  install the newest dp-instance that runs the platform,
-                                            or VERSION
-    dp-instance --version                   this dp-instance's version
+Everyday
+  status                               where the instance stands; plans nothing
+  prepare --to VERSION|FILE            build a change to the template code; --open-prs opens it
+  plan [--to | --source | --branch]    plan main, a target or a pushed branch; read only
+  apply                                plan every step, ask, then apply main as merged on GitHub
 
-Every command takes --json: one JSON object per line on stdout, ending with the result, and
-no question asked. A result's status and its exit code are Terraform's: no-changes, 0; error, 1,
-wrong usage included; changes, 2, when something is left, each thing named in the result's left.
-Wrong usage with --json among the arguments ends in a result too, whose reason is usage.
+Setup and access
+  setup [--repository URL]             clone what's missing and map the Component Repositories
+  preflight [--to VERSION|FILE]        each component's checks of this workstation
+  template-access setup | check        set up or check this workstation's template access
+  vscode                               keep .dp-instance out of VS Code's repository list
+  self update [--to VERSION|FILE]      install the dp-instance a Release Manifest names
+
+Rare
+  secret list | set | reload | rotate  list, set, reload or rotate secrets
+  initial-deployment init | plan | apply
+                                       deploy a new instance's Terraform state account
+  component init TEMPLATE --repository URL
+                                       get a joining component's template and list it
+  unlock RUN                           clear the run lock a hung command holds
+
+`dp-instance COMMAND --help` says the rest. Every command takes --json: one JSON object per line
+on stdout, ending with the result, and no question asked.
+
+A command that finds the run lock held waits for it at a terminal, saying who holds it and for how
+long, until it is released or Ctrl-C stops the wait; without a terminal, or with --json, it
+refuses. The secret commands don't wait: at a terminal they ask whether to go on beside it,
+and `secret set` with every field given goes on without asking.
+
+Exit codes: 0, nothing is left to do. 2, something is left, and the result names each thing.
+1, an error, wrong usage included.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from typing import NoReturn
 from . import (
     apply,
     components,
+    gitops,
     initial_deployment,
     installed,
     joining,
@@ -61,10 +64,19 @@ from . import (
     status,
     template_access,
     transient,
+    vscode,
 )
+from .manifest import VERSION
 from .outcome import ERROR, EXIT_CODES, NO_CHANGES, USAGE, Result, Stop
 from .screen import Screen
 from .session import Options, Session, terminal
+
+# What `dp-instance` alone says, reading nothing.
+ALONE = """\
+dp-instance deploys, upgrades and operates one Platform Instance from this workstation.
+
+dp-instance status    where the instance stands
+dp-instance --help    every command"""
 
 
 class Usage(Exception):
@@ -98,8 +110,8 @@ def _parser() -> Parser:
         "--auto-approve",
         action="store_true",
         help=(
-            "Approve each change that destroys nothing without asking. A destroy or replacement, or "
-            "a change that doesn't say whether it destroys, always needs a person at a terminal."
+            "Approve each change that destroys nothing without asking. A destroy or replacement "
+            "still asks, at a terminal."
         ),
     )
     # Without a terminal, the only way to approve the secret commands.
@@ -111,6 +123,8 @@ def _parser() -> Parser:
     )
     parser = Parser(
         prog="dp-instance",
+        # Written out, since argparse leaves the commands it doesn't list out of its own.
+        usage="%(prog)s [-h] [--json] [--version] [COMMAND ...]",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         parents=[common],
@@ -121,14 +135,16 @@ def _parser() -> Parser:
         version=f"dp-instance {installed.version() or '(a local copy, not a published version)'}",
         help="Show this dp-instance's version.",
     )
-    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    # The description lists the commands, grouped, so argparse lists none of its own.
+    commands = parser.add_subparsers(
+        dest="command", metavar="COMMAND", help=argparse.SUPPRESS, prog="dp-instance"
+    )
     commands.add_parser(
-        "status", parents=[common], help="Show where the instance stands, planning nothing."
+        "status", parents=[common], description="Show where the instance stands, planning nothing."
     )
     setup_parser = commands.add_parser(
         "setup",
         parents=[common],
-        help="Clone the instance's Component Repositories that are missing here, and map them.",
         description=(
             "Clone the Client Infrastructure Repository from --repository when this folder has none, then "
             "every Component Repository its config/infrastructure/components.json names that is missing "
@@ -140,20 +156,13 @@ def _parser() -> Parser:
         metavar="URL",
         help="The Client Infrastructure Repository's address, which setup clones into this folder.",
     )
-    setup_parser.add_argument(
-        "--auto-approve", action="store_true", help="Write the map setup found without asking."
-    )
     checking = commands.add_parser(
         "preflight",
         parents=[common],
-        help=(
-            "Run each component's own checks of this workstation, from main's code or with --to a "
-            "Platform Version's; holds no run lock."
-        ),
         description=(
             "Run each component's own preflight, all at once: its checks of this workstation, its tools, "
-            "its sign-in and its access. From main's code, or with --to the templates of that Platform "
-            "Version, against copies of origin/main in .dp-instance/preflight/. It changes nothing, starts "
+            "its sign-in and its access. From main's code, or with --to or --source the target's "
+            "templates, against copies of origin/main in .dp-instance/preflight/. It changes nothing, starts "
             "no run and holds no run lock, so it runs beside any command, signed out and before the state "
             "account exists; each preflight says what it needs. Neither prepare, plan nor apply runs one; "
             "initial-deployment plan runs Infrastructure's."
@@ -162,113 +171,149 @@ def _parser() -> Parser:
     preparing = commands.add_parser(
         "prepare",
         parents=[common],
-        help=(
-            "Write a change into dp-instance's copies of the repositories: your branch's commits, or with "
-            "--to an upgrade to a Platform Version. With --and-open, open its pull requests too."
-        ),
         description=(
-            "Write a change into dp-instance's copies of the repositories, in .dp-instance/prepare/, built "
-            "again every time: main, with --to an upgrade to a Platform Version, which runs each "
-            "repository's upgrade and each component's migrate and commits what each wrote, then your "
-            "branch's commits. It records the change in "
-            ".dp-instance/prepared.json, runs no step and pushes nothing; dp-instance plan --local then plans it. "
-            "With --and-open it pushes the change's branches and opens one pull request per repository, "
-            "unless another change is open; with --update-open it adds your commits to the open change. "
-            "At a terminal, with no local change, a plain prepare asks "
-            "what to prepare, your edits or an upgrade, and for an upgrade which Platform Version; with "
-            "a local upgrade, whether to build it again or drop it for config edits. At a "
-            "terminal, any prepare but an upgrade's first asks whether to commit your uncommitted edits "
-            "first; an upgrade asks whether to include commits main hasn't, which are left out without a "
-            "terminal. Each checkout it touches gets the result as dp-instance/change, and at a terminal "
-            "it asks whether to switch to it. It ends changes, exit code 2, while there is a local change or "
-            "a pull request it opened left to merge; or no-changes, 0."
+            "Build a change to the instance's template code on this workstation and show what "
+            "changes in each repository: with --to an upgrade to a Platform Release, or a "
+            "candidate's manifest file; with --source a template's branch or commit from its "
+            "Development Repository. It builds in .dp-instance/prepare/, from main as GitHub holds "
+            "it: each repository's upgrade where its template's commit differs, then that "
+            "repository's components' migrate, committing what each wrote. It writes nothing else "
+            "unless --open-prs pushes platform-<version>, or platform-source/<template> for "
+            "--source, and opens or updates one pull request per repository. Nobody else commits "
+            "to these branches: a commit there that dp-instance didn't write stops it before any "
+            "push. It ends no-changes, 0, when nothing differs or every pull request merged; "
+            "changes, 2, when something differs or a pull request is left to merge; or error, 1."
         ),
     )
-    for sub, what in (
-        (checking, "The published Platform Version whose templates' checks run, such as 2026.8.0."),
-        (
-            preparing,
-            "The published Platform Version to upgrade to, the next required stop, such as 2026.8.0.",
-        ),
-    ):
-        target = sub.add_mutually_exclusive_group()
-        target.add_argument("--to", metavar="VERSION", help=what)
-        target.add_argument(
-            "--candidate",
-            metavar="FILE",
-            # For Data Methods' own pre-release instance only: an unpublished Candidate Manifest.
-            help=argparse.SUPPRESS,
-        )
-    preparing.add_argument(
-        "--and-open",
-        action="store_true",
-        help="Push the change's branches and open its pull requests, as this prepare built it.",
-    )
-    # It keeps the open change's target, so it takes none: `target` is prepare's, the last above.
+    target = checking.add_mutually_exclusive_group()
     target.add_argument(
-        "--update-open",
+        "--to",
+        metavar="VERSION|FILE",
+        type=_target,
+        help="A published Platform Version whose templates' checks run, such as 2026.11.0, or a "
+        "Release Manifest file.",
+    )
+    _source_option(target)
+    # Its own usage error, for a template `--source` names twice, which `main` refuses.
+    checking.set_defaults(refused=checking.error)
+    target = preparing.add_mutually_exclusive_group(required=True)
+    target.add_argument(
+        "--to",
+        metavar="VERSION|FILE",
+        type=_target,
+        help=(
+            "A published Platform Version, such as 2026.11.0, or a Release Manifest file, such as "
+            "candidates/2026.11.0/candidate-3.json."
+        ),
+    )
+    _source_option(target)
+    preparing.set_defaults(refused=preparing.error)
+    opening = preparing.add_mutually_exclusive_group()
+    opening.add_argument(
+        "--open-prs",
         action="store_true",
         help=(
-            "Add your commits to the instance's open change, on its branches as GitHub holds them, "
-            "and open any of its pull requests missing."
+            "Push the branch where it differs and open or update one pull request per repository "
+            "it changes. It closes your own open pull request of another platform- branch in each "
+            "repository it pushes to, and of its own branch in a repository the target no longer "
+            "changes."
         ),
     )
-
-    # Its own usage error, for `--and-open` with `--update-open`, which `main` refuses.
-    preparing.set_defaults(refused=preparing.error)
+    opening.add_argument(
+        "--auto-merge",
+        action="store_true",
+        help=(
+            "For Data Methods' development instance: as --open-prs, then turn on GitHub's "
+            "auto-merge, squash, on each pull request."
+        ),
+    )
     preparing.add_argument(
         "--auto-approve",
         action="store_true",
-        help=(
-            "Open beside merged work no apply has applied, or add to another operator's open change, "
-            "without asking."
-        ),
+        help="Replace or put back a source another person merged, without asking.",
     )
     planning = commands.add_parser(
         "plan",
         parents=[common],
-        help="Plan every step of every component, read only, or one step with --step.",
         description=(
-            "Plan every step of every component, read only: the local change (--local), the open "
-            "change (--open) or main as GitHub holds it (--main). With none, a terminal asks and a "
-            "script names the choices. A change main has moved past is planned only after a warning. "
-            "Plans go to the run's folder, and with --open --update-pull-requests into its pull "
-            "requests. It ends no-changes, 0; changes, 2, when a step has changes or is deferred or a "
-            "check that blocks didn't pass; or error, 1."
+            "Plan every step of every component, read only: main as GitHub holds it; with --to or "
+            "--source the target prepare builds, built here in .dp-instance/plan/; with --branch "
+            "that branch in each repository that has it, the others at main. Plans go to the run's "
+            "folder, and with --update-prs onto the open pull requests of the target or branch, in "
+            "one comment per person, edited in place. It ends no-changes, 0; changes, 2, when a step "
+            "has changes or is deferred or a check that blocks didn't pass; or error, 1. With "
+            "--component or --step it plans that part alone."
         ),
     )
-    which = planning.add_mutually_exclusive_group()
-    which.add_argument("--local", action="store_true", help="Plan the local change.")
-    which.add_argument("--open", action="store_true", help="Plan the open change.")
-    which.add_argument("--main", action="store_true", help="Plan main as GitHub holds it.")
+    subject = planning.add_mutually_exclusive_group()
+    subject.add_argument(
+        "--to",
+        metavar="VERSION|FILE",
+        type=_target,
+        help="A published Platform Version, such as 2026.11.0, or a Release Manifest file.",
+    )
+    _source_option(subject)
+    subject.add_argument(
+        "--branch",
+        metavar="NAME",
+        type=_branch,
+        help="Plan this branch as GitHub holds it, in each repository that has it, the others at main.",
+    )
     planned = planning.add_mutually_exclusive_group()
     planned.add_argument(
         "--step",
         metavar="NAME",
-        help="Plan one step alone, as things stand, by its full name: repository/component/step.",
+        help=(
+            "Plan one step alone, as things stand, by its full name, repository/component/step, or "
+            "its name alone when only one step has it."
+        ),
     )
-    planned.add_argument(
-        "--update-pull-requests",
+    planned.add_argument("--component", metavar="KEY", help=_component_help("Plan"))
+    planning.add_argument(
+        "--update-prs",
         action="store_true",
         help=(
-            "With --open, write the plan into each of its pull requests' descriptions, while each "
-            "is at the commit planned."
+            "Write the plan in your comment on each open pull request of the target or branch, "
+            "only while each holds exactly what was planned."
         ),
     )
-    # Its own usage error, for `--update-pull-requests` without `--open`, which `main` refuses.
+    # Its own usage error, for `--update-prs` that has no pull requests, which `main` refuses.
     planning.set_defaults(refused=planning.error)
-    commands.add_parser(
+    applying = commands.add_parser(
         "apply",
         parents=[common, approving],
-        help=(
-            "Plan every step, show what will change, ask, then apply main as merged on GitHub, once the "
-            "open change's pull requests merge. At a terminal, r runs a check that didn't pass again."
+        description=(
+            "Plan every step, show what will change, ask, then apply main as merged on GitHub. At a "
+            "terminal, r runs a check that didn't pass again. With --component it plans and applies "
+            "that component's steps alone, never an upgrade to another Platform Version, and names the "
+            "components it leaves behind. With --step it does so for one step, and records no applied "
+            "commit for its component."
         ),
     )
+    alone = applying.add_mutually_exclusive_group()
+    alone.add_argument(
+        "--step",
+        metavar="NAME",
+        help=(
+            "Apply one step alone, by its full name, repository/component/step, or its name alone "
+            "when only one step has it, against what the components it reads from have published."
+        ),
+    )
+    alone.add_argument("--component", metavar="KEY", help=_component_help("Apply"))
+    applying.add_argument(
+        "--approve-destroys",
+        action="store_true",
+        help=(
+            "With --auto-approve, also approve each destroy and replacement the plan names, without "
+            "asking. The run record lists them."
+        ),
+    )
+    # Its own usage error, for `--approve-destroys` without `--auto-approve`, which `main` refuses.
+    applying.set_defaults(refused=applying.error)
     initial = commands.add_parser(
         "initial-deployment",
         parents=[common],
-        help="Deploy a new instance's Terraform state account and what it needs once: init, plan, then apply.",
+        description="Deploy a new instance's Terraform state account and what it needs once: init, plan, then apply.",
     )
     initial_commands = initial.add_subparsers(dest="initial", metavar="ACTION", required=True)
     starting = initial_commands.add_parser(
@@ -297,11 +342,12 @@ def _parser() -> Parser:
             "the checkout takes its name and its origin."
         ),
     )
-    target = starting.add_mutually_exclusive_group()
-    target.add_argument(
-        "--to", metavar="VERSION", help="The published Platform Version, such as 2026.9.0."
+    starting.add_argument(
+        "--to",
+        metavar="VERSION|FILE",
+        type=_target,
+        help="A published Platform Version, such as 2026.11.0, or a Release Manifest file.",
     )
-    target.add_argument("--candidate", metavar="FILE", help=argparse.SUPPRESS)
     starting.add_argument(
         "--instance",
         metavar="KEY",
@@ -326,7 +372,7 @@ def _parser() -> Parser:
         ),
     )
     joining_parser = commands.add_parser(
-        "component", parents=[common], help="Get a joining component's template."
+        "component", parents=[common], description="Get a joining component's template."
     )
     joining_commands = joining_parser.add_subparsers(
         dest="joining", metavar="ACTION", required=True
@@ -353,31 +399,39 @@ def _parser() -> Parser:
             "components.json names and the checkout takes as its origin."
         ),
     )
-    joins.add_argument("--candidate", metavar="FILE", help=argparse.SUPPRESS)
+    _source_option(joins)
+    # Its own usage error, for a template `--source` names twice, which `main` refuses.
+    joins.set_defaults(refused=joins.error)
     unlocking = commands.add_parser(
         "unlock",
         parents=[common],
-        help="Clear the run lock the named run holds, when its command hangs while its process is alive.",
+        description="Clear the run lock the named run holds, when its command hangs while its process is alive.",
     )
     unlocking.add_argument(
         "run", metavar="RUN", help="The run that holds the lock, as status names it."
     )
-    itself = commands.add_parser("self", parents=[common], help="Install another dp-instance.")
+    itself = commands.add_parser(
+        "self", parents=[common], description="Install another dp-instance."
+    )
     itself_commands = itself.add_subparsers(dest="itself", metavar="ACTION", required=True)
     updating = itself_commands.add_parser(
         "update",
         parents=[common],
         help=(
-            "Install the newest published dp-instance that runs the Platform Version main records, "
-            "never an older one; outside an instance folder, the newest. Or the one --to names."
+            "Install the dp-instance a Release Manifest names: the manifest of the Platform Version "
+            "the instance runs; outside an instance folder, the newest published one; or the one "
+            "--to names."
         ),
     )
     updating.add_argument(
-        "--to", metavar="VERSION", help="An exact published dp-instance version, such as 9.0.0."
+        "--to",
+        metavar="VERSION|FILE",
+        type=_target,
+        help="A Platform Version, such as 2026.11.0, or a Release Manifest file.",
     )
 
     access = commands.add_parser(
-        "template-access", parents=[common], help="Set up or check template access."
+        "template-access", parents=[common], description="Set up or check template access."
     )
     access_commands = access.add_subparsers(dest="access", metavar="ACTION", required=True)
     for name, text, default in (
@@ -406,8 +460,17 @@ def _parser() -> Parser:
                 help=argparse.SUPPRESS,
             )
 
+    commands.add_parser(
+        "vscode",
+        parents=[common],
+        description=(
+            "Add .dp-instance to git.repositoryScanIgnoredFolders in the instance folder's "
+            ".vscode/settings.json, so VS Code's Source Control doesn't list dp-instance's own "
+            "copies of the repositories."
+        ),
+    )
     secret = commands.add_parser(
-        "secret", parents=[common], help="List, set, reload or rotate secrets."
+        "secret", parents=[common], description="List, set, reload or rotate secrets."
     )
     secret_commands = secret.add_subparsers(dest="secret", metavar="ACTION", required=True)
     listing = secret_commands.add_parser(
@@ -454,6 +517,65 @@ def _parser() -> Parser:
     return parser
 
 
+def _component_help(doing: str) -> str:
+    """What `--component` says of itself, for a plan or an apply."""
+    return (
+        f"{doing} one component's steps alone, by its key in config/infrastructure/components.json, "
+        "such as datahub: against what the components it reads from have published."
+    )
+
+
+def _branch(text: str) -> str:
+    """A `--branch` option's name: a branch Git takes, other than `main`."""
+    if text == "main":
+        raise argparse.ArgumentTypeError("names main, which a plain plan reads")
+    if not gitops.BRANCH.fullmatch(text):
+        raise argparse.ArgumentTypeError(f"{text} isn't a branch name dp-instance takes")
+    return text
+
+
+def _source_option(group: argparse.ArgumentParser | argparse._MutuallyExclusiveGroup) -> None:
+    """`--source TEMPLATE=REF`, once for each template, beside the group's other targets."""
+    group.add_argument(
+        "--source",
+        metavar="TEMPLATE=REF",
+        type=_source,
+        action="append",
+        help=(
+            "For Data Methods' development instance: that template's branch or full commit in its "
+            "Development Repository, the rest as the instance runs it. Once for each template."
+        ),
+    )
+
+
+def _target(text: str) -> str:
+    """A `--to` option's target: an existing Release Manifest file, else a Platform Version."""
+    if Path(text).is_file() or VERSION.fullmatch(text):
+        return text
+    raise argparse.ArgumentTypeError(
+        "takes a Platform Version, such as 2026.11.0, or a Release Manifest file"
+    )
+
+
+def _source(text: str) -> tuple[str, str]:
+    """A `--source` option's template and its ref, a branch or a full commit SHA."""
+    template, equals, ref = text.partition("=")
+    if not equals or not template_access.KEY.fullmatch(template) or not ref or ref != ref.strip():
+        raise argparse.ArgumentTypeError(
+            "takes TEMPLATE=REF: a Template Repository Key, then = and a branch or a full commit SHA"
+        )
+    return template, ref
+
+
+def _sources(arguments: argparse.Namespace) -> dict[str, str] | None:
+    """Each template `--source` names and its ref; a template named twice is wrong usage."""
+    named: list[tuple[str, str]] = getattr(arguments, "source", None) or []
+    for template in sorted({template for template, _ in named}):
+        if sum(template == other for other, _ in named) > 1:
+            arguments.refused(f"argument --source: names {template} twice")
+    return dict(named) or None
+
+
 def _field(text: str) -> tuple[str, str]:
     """A `FIELD=...` option's field, and what follows its first `=`."""
     name, equals, rest = text.partition("=")
@@ -465,8 +587,13 @@ def _field(text: str) -> tuple[str, str]:
 
 def _dispatch(arguments: argparse.Namespace, screen: Screen) -> Result:
     start = Path.cwd()
+    if arguments.command is None:
+        screen.read()
+        screen.blank()
+        screen.note(ALONE)
+        return Result("", NO_CHANGES, ALONE)
     if arguments.command == "setup":
-        return setup.setup(start, screen, arguments.auto_approve, arguments.repository)
+        return setup.setup(start, screen, arguments.repository)
     if arguments.command == "template-access":
         if arguments.access == "setup":
             return template_access.setup(
@@ -479,9 +606,12 @@ def _dispatch(arguments: argparse.Namespace, screen: Screen) -> Result:
         return template_access.check(screen, start, arguments.template, instance=arguments.instance)
     if arguments.command == "self":
         return self_update.self_update(screen, start, arguments.to)
+    if arguments.command == "vscode":
+        return vscode.vscode(screen, start)
     options = Options(
         json=arguments.json,
         auto_approve=getattr(arguments, "auto_approve", False),
+        approve_destroys=getattr(arguments, "approve_destroys", False),
     )
     if arguments.command == "initial-deployment":
         # These run before the instance is mapped or its state account exists, so with no session.
@@ -490,7 +620,6 @@ def _dispatch(arguments: argparse.Namespace, screen: Screen) -> Result:
                 screen,
                 start,
                 arguments.to,
-                arguments.candidate,
                 arguments.instance,
                 arguments.repository,
             )
@@ -498,10 +627,30 @@ def _dispatch(arguments: argparse.Namespace, screen: Screen) -> Result:
             return initial_deployment.plan(screen, start, options)
         return initial_deployment.apply(screen, start, options)
     session = Session(options, start, screen=screen)
-    command = arguments.command or "status"
-    if command == "preflight":
-        return preflight.preflight(session, arguments.to, arguments.candidate)
-    return _on_instance(session, command, arguments)
+    if arguments.command == "preflight":
+        return preflight.preflight(session, arguments.to, arguments.sources)
+    if arguments.command == "prepare":
+        # Prepare and plan hold no run lock: each writes only its own copies.
+        with session.recorded():
+            return prepare.prepare(
+                session,
+                arguments.to,
+                arguments.sources,
+                open_prs=arguments.open_prs,
+                auto_merge=arguments.auto_merge,
+            )
+    if arguments.command == "plan":
+        with session.recorded():
+            return plan.plan(
+                session,
+                arguments.step,
+                to=arguments.to,
+                sources=arguments.sources,
+                branch=arguments.branch,
+                update_prs=arguments.update_prs,
+                component=arguments.component,
+            )
+    return _on_instance(session, arguments.command, arguments)
 
 
 def _on_instance(session: Session, command: str, arguments: argparse.Namespace) -> Result:
@@ -510,7 +659,16 @@ def _on_instance(session: Session, command: str, arguments: argparse.Namespace) 
         return status.status(session)
     if command == "unlock":
         return lock.unlock(session, arguments.run)
-    named = (command, getattr(arguments, "secret", None), getattr(arguments, "joining", None))
+    component = getattr(arguments, "component", None)
+    step = getattr(arguments, "step", None)
+    # The lock names the one component or step an apply works on, as `apply --component datahub`.
+    named = (
+        command,
+        getattr(arguments, "secret", None),
+        getattr(arguments, "joining", None),
+        *(("--component", component) if component else ()),
+        *(("--step", step) if step else ()),
+    )
     # A secret command may go on beside another command's lock, once a person says so.
     secret = getattr(arguments, "secret", None) if command == "secret" else None
     anyway = {
@@ -528,31 +686,10 @@ def _on_instance(session: Session, command: str, arguments: argparse.Namespace) 
     ):
         if command == "component":
             return joining.init(
-                session, arguments.template, arguments.repository, arguments.candidate
-            )
-        if command == "prepare":
-            return prepare.prepare(
-                session,
-                arguments.to,
-                arguments.candidate,
-                opening=arguments.and_open,
-                updating=arguments.update_open,
+                session, arguments.template, arguments.repository, arguments.sources
             )
         if command == "apply":
-            return apply.apply(session)
-        if command == "plan":
-            chosen = (
-                plan.PREPARED
-                if arguments.local
-                else plan.PULL_REQUESTS
-                if arguments.open
-                else plan.MAIN
-                if arguments.main
-                else None
-            )
-            return plan.plan(
-                session, arguments.step, chosen, updating=arguments.update_pull_requests
-            )
+            return apply.apply(session, component, step)
         if arguments.secret == "list":
             return secrets.list_secrets(session, arguments.name)
         if arguments.secret == "set":
@@ -625,12 +762,23 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     try:
         arguments = parser.parse_args(argv)
-        # What argparse's exclusive groups can't say: `--update-open` is in the group of `--to`
-        # and `--candidate`, and `--update-pull-requests` in that of `--step`.
-        if getattr(arguments, "and_open", False) and arguments.update_open:
-            arguments.refused("argument --update-open: not allowed with argument --and-open")
-        if getattr(arguments, "update_pull_requests", False) and not arguments.open:
-            arguments.refused("argument --update-pull-requests: only allowed with argument --open")
+        # What argparse's exclusive groups can't say: `--source` names each template once,
+        # `--update-prs` needs a target or a branch and the whole plan, and `--approve-destroys`
+        # needs `--auto-approve`.
+        arguments.sources = _sources(arguments)
+        if getattr(arguments, "update_prs", False):
+            if not (arguments.to or arguments.sources or arguments.branch):
+                arguments.refused(
+                    "argument --update-prs: plain plan plans main, which has no pull requests"
+                )
+            if arguments.component or arguments.step:
+                arguments.refused(
+                    "argument --update-prs: writes the whole plan; leave out --component and --step"
+                )
+        if getattr(arguments, "approve_destroys", False) and not arguments.auto_approve:
+            arguments.refused(
+                "argument --approve-destroys: only allowed with argument --auto-approve"
+            )
     except Usage as wrong:
         return wrong_usage(wrong, "--json" in argv)
     except SystemExit:
@@ -640,20 +788,17 @@ def main(argv: list[str] | None = None) -> int:
     screen = Screen(json_mode=arguments.json, interactive=terminal())
     # A retry's line goes straight to stderr; this saves it with what the screen prints.
     transient.save_to(screen.save)
-    command = (
-        " ".join(
-            part
-            for part in (
-                arguments.command,
-                getattr(arguments, "access", None),
-                getattr(arguments, "initial", None),
-                getattr(arguments, "joining", None),
-                getattr(arguments, "secret", None),
-                getattr(arguments, "itself", None),
-            )
-            if part
+    command = " ".join(
+        part
+        for part in (
+            arguments.command,
+            getattr(arguments, "access", None),
+            getattr(arguments, "initial", None),
+            getattr(arguments, "joining", None),
+            getattr(arguments, "secret", None),
+            getattr(arguments, "itself", None),
         )
-        or "status"
+        if part
     )
     # At a terminal, one spinner runs from here; each section takes it over, and a question or a
     # stop ends it. Without a terminal, a line says the command is alive whenever nothing prints

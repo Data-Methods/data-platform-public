@@ -196,6 +196,21 @@ def write_atomically(path: Path, value: str, *, private: bool) -> None:
 # Keys -------------------------------------------------------------------------------------
 
 
+def windows_line_endings(path: Path) -> bool:
+    """Whether a key file holds Windows line endings, which Git for Windows' ssh-keygen doesn't
+    read."""
+    return b"\r\n" in path.read_bytes()
+
+
+def line_feeds(path: Path) -> bool:
+    """Rewrite a key file with Windows line endings to line feeds only; whether it did."""
+    if not windows_line_endings(path):
+        return False
+    value = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    write_atomically(path, value, private=True)
+    return True
+
+
 def public_identity(value: str, label: str) -> str:
     fields = value.split()
     if len(fields) < 2 or fields[0] != "ssh-ed25519":
@@ -333,8 +348,11 @@ def existing_vault(vault: str | None, name: str, subscription: str | None) -> st
 
 
 def download(vault: str, name: str, destination: Path) -> bool:
-    """Download a secret's value into a file only its owner reads; False when the vault holds
-    no such secret."""
+    """Download a secret's value into a file only its owner reads, with line feeds only; False
+    when the vault holds no such secret.
+
+    On Windows the Azure CLI writes the file with Windows line endings.
+    """
     write_atomically(destination, "", private=True)
     try:
         found = processes.run(
@@ -360,6 +378,7 @@ def download(vault: str, name: str, destination: Path) -> bool:
         if destination.is_file():
             restrict_file(destination, private=True)
     if found.ok:
+        line_feeds(destination)
         return True
     if re.search(r"SecretNotFound|not found", found.stdout + found.stderr, re.IGNORECASE):
         return False
@@ -587,6 +606,34 @@ def ssh_command() -> str:
     return f'git config --global core.sshCommand "{value}"'
 
 
+def _rewriting(url: str, through: str) -> tuple[str, str] | None:
+    """The `insteadOf` rule in a Git configuration file that sends ``url`` to ``through``: its
+    name and its file, as Git prints them. dp-instance's own rules, which Git takes from the
+    command line, aren't one; the operator's own configuration is theirs to change."""
+    found = gitops.git(
+        "config",
+        "--null",
+        "--show-scope",
+        "--show-origin",
+        "--get-regexp",
+        r"^url\..*\.insteadof$",
+        check=False,
+    )
+    fields = found.stdout.split("\0") if found.ok else []
+    for scope, origin, entry in zip(fields[0::3], fields[1::3], fields[2::3], strict=False):
+        key, _, value = entry.partition("\n")
+        base = key.removeprefix("url.").removesuffix(".insteadof")
+        if (
+            scope != "command"
+            and origin.startswith("file:")
+            and value
+            and url.startswith(value)
+            and through == base + url.removeprefix(value)
+        ):
+            return f"url.{base}.insteadOf", origin.removeprefix("file:")
+    return None
+
+
 def reach(access: Access, url: str) -> str:
     """A note that Git reaches ``url`` through the alias, with its own rules and the ssh it runs,
     naming the repository by its GitHub HTTPS URL whatever form the record uses."""
@@ -594,7 +641,14 @@ def reach(access: Access, url: str) -> str:
     through = gitops.git("ls-remote", "--get-url", url).stdout.strip()
     if not through.startswith(prefix):
         source = "directly" if through == url else f"from {through}"
-        raise failed(f"Git fetches {url} {source}, not through {access.alias}")
+        rule = _rewriting(url, through)
+        named = (
+            f": the rule {rule[0]} in {rule[1]} sends it there. Remove it with "
+            f'`git config --file "{rule[1]}" --unset-all "{rule[0]}"`, then run this command again'
+            if rule is not None
+            else ""
+        )
+        raise failed(f"Git fetches {url} {source}, not through {access.alias}{named}")
     found = gitops.git("ls-remote", url, "HEAD", check=False)
     if found.ok:
         return f"https://github.com/{through.removeprefix(prefix)} answers through {access.alias}"
@@ -948,6 +1002,11 @@ def _key_files(
         new_keypair(access)
         lines.append(f"Created a new Template Read Keypair. {ELSEWHERE}.")
         created = True
+    elif line_feeds(access.private):
+        lines.append(
+            "Rewrote the Template Read Private Key with line feeds only, which Git for Windows' "
+            "ssh-keygen reads."
+        )
 
     restrict_file(access.private, private=True)
     ensure_public(access)
@@ -1215,6 +1274,13 @@ def _check_template(
     checked = _Checked(access)
     if not access.private.is_file():
         checked.fail("Key:", f"no private key at {access.private}")
+    elif windows_line_endings(access.private):
+        checked.fail(
+            "Key:",
+            f"{access.private} holds Windows line endings, which Git for Windows' ssh-keygen doesn't "
+            "read. `dp-instance template-access setup` rewrites it.",
+        )
+        checked.fixed += 1
     else:
         key_problems = _key_problems(access)
         checked.fail("Key:", *key_problems)
