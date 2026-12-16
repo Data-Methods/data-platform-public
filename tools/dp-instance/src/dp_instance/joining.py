@@ -2,47 +2,43 @@
 others, list it in the Membership List and add the checkout to the repository map.
 
 The template comes at the instance's own release, the one `main` records, or with `--source` at
-a commit of its Development Repository, with its sample configuration in `config/`. The entry in
-`components.json` is the change that adds the component: a plan plans the component from its
-checkout's `main`, and the apply creates its repository.
-
-A source is also how a template the release doesn't name joins: the components its source's own
-template manifest lists are its entry in the release's order, placed last.
-
-A join with a source stores its manifest in the shared state: the manifest `main` is on with the
-joined template at its source's commit, which names the release for every command once the
-checkout's `main` records that commit. It is stored before the checkout is made, so no checkout
-is ever left with nothing to name its release, and a join that fails removes it.
+a commit of its Development Repository, with its sample configuration in `config/`. Its components
+are the ones its new checkout's template manifest lists. The entry in `components.json` is the
+change that adds the component: a plan plans the component from its checkout's `main`, and the
+apply creates its repository. A repository a destroy kept, whose `main` names this instance and
+component (`new_checkout.refuse_unkept`), takes the template on top as one commit, its `config/`
+kept, and the apply imports it. A join that fails removes the checkout it made.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 
 from . import (
+    active,
     applied,
     gitops,
+    listing,
     new_checkout,
-    places,
     running,
     targets,
     template_access,
     template_sources,
 )
+from .active import Standing
 from .instance import COMPONENTS, Mapped, stored_path
-from .manifest import Manifest, family, published
+from .manifest import Entry, Manifest, built
 from .membership import Membership
-from .outcome import NO_CHANGES, Result, Stop, failed
+from .outcome import NO_CHANGES, Result, failed
 from .session import Session
-from .shared import Shared
 
 
 def _on_source(
     session: Session, on: Manifest, template: str, sources: Mapping[str, str]
-) -> tuple[Manifest, str]:
+) -> Manifest:
     """The release `main` is on, ``on``, with the joining template at its source's commit, read
-    through the instance's key for the template's Development Repository. A template ``on``
-    doesn't name joins its order last, with the components its source's own manifest lists."""
+    through the instance's key for the template's Development Repository."""
     instance = session.instance
     others = sorted(set(sources) - {template})
     if others:
@@ -60,20 +56,24 @@ def _on_source(
         ]
     )
     commits = template_sources.resolve({template: url}, sources)
-    joining = (
-        template_sources.joining(instance, on, template, url, commits[template])
-        if on.repository(template) is None
-        else None
-    )
-    return targets.on_sources(on, commits, joining), "canary"
+    repo = url.removeprefix("https://github.com/")
+    return targets.on_sources(on, {template: Entry(repo, commits[template], None)})
 
 
-def _remove(shared: Shared, name: str) -> None:
-    """Remove the join's stored manifest after a join that failed, if it can be."""
-    try:
-        shared.remove_manifest(name)
-    except Stop:
-        return
+def _on_release(session: Session, on: Manifest, standing: Standing, template: str) -> Manifest:
+    """The release `main` is on, ``on``, with the joining template at the commit its published
+    release names."""
+    releases = session.releases
+    version = standing.published_as or standing.at
+    if version not in releases.published():
+        raise failed(
+            f"Platform {standing.at} isn't published, so no release names {template}'s commit: "
+            f"name one with --source {template}=<branch or commit>; nothing was made."
+        )
+    entry = releases.manifest(str(version)).templates.get(template)
+    if entry is None:
+        return on
+    return built(on.platform_version, None, {**on.templates, template: entry}, on.origin)
 
 
 def init(
@@ -99,24 +99,23 @@ def init(
             "The repository map holds no Infrastructure repository, whose list the entry joins."
         )
     listed = Membership.read(instance.infrastructure.path)
+    listed.check_address(address)
     screen.reading("Reading the instance's repositories")
-    _, copies = places.mains(instance)
-    recorded = places.records(copies)
-    resolved = targets.resolve(releases, recorded, session.stored)
-    if resolved is None:
-        raise targets.part_merged(recorded)
-    manifest = resolved.manifest
-    channel = "stable" if published(manifest.origin) else "canary"
+    _, copies = session.mains()
+    manifest, standing = targets.on_main(active.on_main(copies), releases)
     if sources:
-        manifest, channel = _on_source(session, manifest, template, sources)
-    found = new_checkout.source(releases, manifest, channel, template)
-    # `source` refuses a template the release doesn't include.
-    joining = manifest.repository(template)
-    assert joining is not None
-    keys = tuple(component.key for component in joining.components)
-    entries = listed.joining(keys, template, address)
-    outputs = applied.attempt(instance, manifest, copies)
-    runs = running.said(instance, releases, manifest, outputs, copies, session.stored)
+        manifest = _on_source(session, manifest, template, sources)
+    else:
+        manifest = _on_release(session, manifest, standing, template)
+    found = new_checkout.source(manifest, template)
+    outputs = applied.attempt(instance, copies)
+    owner = applied.maintained(address, outputs.taken())
+    if owner is not None:
+        raise failed(
+            f"{address} is the Managed Repository {owner} maintains, which is no component's own; "
+            "nothing was made."
+        )
+    runs = running.said(instance, releases, outputs, copies)
     screen.header(
         instance.key,
         runs,
@@ -124,23 +123,52 @@ def init(
     )
     screen.begin("the checkout")
     infrastructure = instance.infrastructure.stored
-    shared = session.connect() if sources else None
-    if shared:
-        # Stored first: no published release names the source's commit, which the new checkout
-        # records, so a checkout made with nothing stored would have no release to name.
-        shared.add_manifest(manifest, sources, family(manifest.platform_version), resolved.through)
+    held = {
+        item.key: repository.key
+        for repository in listing.of(copies)
+        for item in repository.components
+    }
+    joined: list[tuple[tuple[str, ...], dict]] = []
+    with screen.busy(f"Reading {address}"):
+        held_main = new_checkout.kept(address, missing=True)
+
+    def check(fetched: Path) -> None:
+        """Refuse a template whose components another repository holds or the list can't take,
+        before its checkout is set up."""
+        keys = tuple(item.key for item in listing.read(template, fetched).components)
+        taken = [f"{key}, which {held[key]} holds" for key in keys if key in held]
+        if taken:
+            raise failed(f"{template} lists {' and '.join(taken)}; nothing was made.")
+        joined.append((keys, listed.joining(keys, template, address)))
+        if held_main:
+            new_checkout.refuse_unkept(fetched, address, instance.key, keys[0], found, url=False)
+
+    new_checkout.make(
+        screen,
+        instance.key,
+        found,
+        destination,
+        template_access.rewrites(instance.key, instance),
+        check,
+    )
+    ((keys, entries),) = joined
     try:
-        new_checkout.make(
-            screen,
-            instance.key,
-            found,
-            destination,
-            template_access.rewrites(instance.key, instance),
-        )
-        if gitops.origin(destination) is None:
+        if held_main:
+            new_checkout.on_kept(destination, address)
+        elif gitops.origin(destination) is None:
             gitops.git("remote", "add", "origin", address, cwd=destination)
         screen.labelled("Origin:", address)
-        new_checkout.sample(screen, destination)
+        new_checkout.sample(screen, destination, instance.key)
+        if held_main:
+            gitops.git("add", "--all", cwd=destination)
+            gitops.git(
+                "commit",
+                "--quiet",
+                "-m",
+                f"{targets.title(manifest)}: the template on the kept repository, its "
+                "configuration kept",
+                cwd=destination,
+            )
         if entries:
             listed.write(entries)
         screen.labelled(
@@ -155,13 +183,19 @@ def init(
         )
         screen.labelled("Mapped:", str(instance.save()))
     except BaseException:
-        if shared:
-            _remove(shared, manifest.origin)
+        try:
+            gitops.remove(destination)
+        except OSError:
+            pass  # the next run names the folder that is in its way
         raise
     message = (
         f"{template} is set up at the instance's {targets.title(manifest)}. Commit "
         f"its entry in {infrastructure} on a branch, set your own values in the checkout's config/, "
         "and commit it to the checkout's main."
+        if not held_main
+        else f"{template} is set up at the instance's {targets.title(manifest)} on its kept "
+        f"repository, its config/ kept. Commit its entry in {infrastructure} on a branch, and "
+        "commit any change to the checkout's config/ to its main."
     )
     screen.ending(NO_CHANGES, message)
     detail = {

@@ -1,6 +1,6 @@
 [project]
 name = "dp-instance"
-version = "11.0.0"
+version = "12.0.0"
 description = "Runs a Platform Instance's upgrades and configuration changes through each component's own CLI."
 license = "MIT"
 requires-python = ">=3.12"
@@ -19,11 +19,17 @@ dp-instance = "dp_instance.cli:main"
 
 [dependency-groups]
 dev = [
+    "dp-template-engine",
     "mypy==2.4.1",
     "pytest==9.0.3",
     "pytest-xdist==3.8.0",
     "ruff==0.16.8",
 ]
+
+# The engine release dp-instance's tests run against, which the Command Center replaces with each
+# release.
+[tool.uv.sources]
+dp-template-engine = { path = "tests/dp-template-engine" }
 
 [build-system]
 requires = ["hatchling==1.27.0"]
@@ -34,9 +40,11 @@ packages = ["src/dp_instance"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The vendored engine's own tests are the engine's to run.
+addopts = ["--ignore=tests/dp-template-engine"]
 markers = [
     "windows: exercises Windows behaviour (paths and files, processes, Git for Windows); the Windows CI job runs only these",
-    "release_gate: takes longer than the ceiling the pull-request job sets on a test (--ceiling); pull requests leave these out, and the dispatch before a release runs them",
+    "release_gate: uses more CPU than the ceiling the pull-request job sets on a test (--ceiling); pull requests leave these out, and the dispatch before a release runs them",
 ]
 
 [tool.mypy]

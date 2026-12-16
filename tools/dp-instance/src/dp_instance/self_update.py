@@ -252,7 +252,7 @@ def _manifest(screen: Screen, start: Path, to: str | None) -> tuple[str, str, st
     named = (
         record is not None
         and version in published
-        and (releases.document(version).get("sources") or {}).get(INFRASTRUCTURE) == record.commit
+        and _names(releases.document(version), record.commit)
     )
     if version in published and not named:
         # Infrastructure's `main` carries a source on a published release.
@@ -268,6 +268,15 @@ def _manifest(screen: Screen, start: Path, to: str | None) -> tuple[str, str, st
     return releases.text(version), f"platform-release/{version}", f"Platform {version}"
 
 
+def _names(document: dict, commit: str) -> bool:
+    """Whether a published manifest names Infrastructure at ``commit``: schema 4 in its
+    `templates`, schema 3 in its `sources`."""
+    entry = (document.get("templates") or {}).get(INFRASTRUCTURE)
+    if isinstance(entry, dict):
+        return entry.get("commit") == commit
+    return (document.get("sources") or {}).get(INFRASTRUCTURE) == commit
+
+
 def read_text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
@@ -275,6 +284,15 @@ def read_text(path: Path) -> str:
         raise failed(
             f"{path} can't be read: {error.strerror or error}. Nothing installed."
         ) from None
+
+
+def _installed(own: str | None, tool: manifest.Tool) -> bool:
+    """Whether the dp-instance a manifest names is the one installed: the same commit, or, with no
+    record of the commit installed, the same version."""
+    found = installed.origin()
+    if found is not None and tool.commit is not None:
+        return found[1] == tool.commit
+    return tool.version is not None and own == tool.version
 
 
 def self_update(screen: Screen, start: Path, to: str | None) -> Result:
@@ -288,7 +306,7 @@ def self_update(screen: Screen, start: Path, to: str | None) -> Result:
     detail["target"] = tool.version
     if tool.minimum and tool.version is not None and installed.at_least(own, tool.version):
         message = f"dp-instance {own} runs it; nothing to install."
-    elif tool.version is not None and own == tool.version:
+    elif _installed(own, tool):
         message = f"dp-instance {own} is installed already; nothing to install."
     if message is not None:
         screen.end()

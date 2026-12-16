@@ -2,8 +2,9 @@
 
     .dp-instance/prepare/<hash>/    what `prepare` builds: its branch in each repository it
                                     changes, `main` in the others
-    .dp-instance/plan/<hash>/       what `plan` plans: `main`, a branch, or what `plan --to` and
-                                    `plan --source` build, which nothing pushes
+    .dp-instance/plan/<n>/<hash>/   what `plan` plans: `main`, a branch, or what `plan --to` and
+                                    `plan --source` build, which nothing pushes, in a set of
+                                    copies one plan holds at a time under the set's `lock`
     .dp-instance/apply/<hash>/      `origin/main`, which `apply` runs and `status`, `secret` and
                                     `component init` read
     .dp-instance/src/<hash>/        the repository's template source at a target, in a folder
@@ -15,15 +16,22 @@
 
 Except the template sources, each is a clone of the checkout with its objects hard-linked. It
 takes the checkout's origin URL and carried Git configuration (`CARRIED`) again each time it is
-used. It keeps its environment between commands and is brought to its commit with Git alone, so
+used. Each keeps its environment between commands and is brought to its commit with Git alone, so
 what a step leaves untracked goes, while what Git ignores, such as the environment, Terraform's
-providers and the engine's machine-local files, stays.
+providers and the engine's machine-local files, stays. A plan takes the first set of plan copies
+no other plan holds, and a new set only when every set is held, so plans run apart without
+building their environments again.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import itertools
+import os
+import sys
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO
 
 from . import clock, gitops, transient
 from .instance import Instance, Mapped, SourceRecord
@@ -35,11 +43,14 @@ APPLY = "apply"
 SOURCE = "src"
 PREFLIGHT = "preflight"
 OWN = (PREPARE, PLAN, APPLY, SOURCE, PREFLIGHT)
-# What earlier dp-instance versions built and nothing reads.
-RETIRED = ("unmerged",)
-# A run removes its template sources as it ends; those a stopped process left go once older
-# than any prepare or plan runs, so a running one's are never removed.
-SOURCE_SECONDS = 24 * 3600
+# The kinds whose folders, but for the sets of plan copies, are each a run's own, which `tidy`
+# removes by age alone.
+RUNS_OWN = (PLAN, SOURCE)
+# A run removes its template sources as it ends; what a stopped process left goes once older than
+# any prepare or plan runs, so a running one's is never removed.
+RUN_OWN_SECONDS = 24 * 3600
+# The file in each set of plan copies whose lock the plan using the set holds.
+LOCK = "lock"
 # The checkout's Git configuration a copy carries: identity, sign-in, GitHub access, signing,
 # includes and Windows long paths.
 CARRIED = (
@@ -48,10 +59,11 @@ CARRIED = (
 )
 
 
-def clone(instance: Instance, kind: str, mapped: Mapped) -> Path:
-    """The repository's copy of this kind, cloned from its checkout the first time, with the
-    checkout's origin URL and carried configuration."""
-    folder = instance.own(kind, mapped.template or mapped.name)
+def clone(instance: Instance, kind: str, mapped: Mapped, run: str | None = None) -> Path:
+    """The repository's copy of this kind, or of one run's own, cloned from its checkout the
+    first time, with the checkout's origin URL and carried configuration."""
+    name = mapped.template or mapped.name
+    folder = instance.own(kind, f"{run}/{name}" if run else name)
     if not gitops.is_checkout_root(folder):
         gitops.remove(folder)
         folder.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +145,7 @@ class Missing(Exception):
 NOT_FOUND = "repository not found"
 
 
-def main_of(instance: Instance, mapped: Mapped, kind: str = APPLY) -> str:
+def main_of(instance: Instance, mapped: Mapped, kind: str = APPLY, run: str | None = None) -> str:
     """The commit `main` holds on GitHub, fetched into the repository's copy of this kind.
 
     A repository whose origin has no `main` yet, such as one that joins before its first push,
@@ -142,7 +154,7 @@ def main_of(instance: Instance, mapped: Mapped, kind: str = APPLY) -> str:
     drops every branch of its origin and points `origin` at the URL the map holds. Any other
     failed fetch stops.
     """
-    folder = clone(instance, kind, mapped)
+    folder = clone(instance, kind, mapped, run)
     found = gitops.remote_git(
         "fetch",
         "--quiet",
@@ -181,22 +193,86 @@ def fetched_before(checkout: Path) -> bool:
     return found.ok
 
 
-def at(instance: Instance, kind: str, mapped: Mapped, commit: str) -> Path:
+def at(instance: Instance, kind: str, mapped: Mapped, commit: str, run: str | None = None) -> Path:
     """The repository's copy of this kind at ``commit``, on `main`; a commit its origin doesn't
     have stops."""
     try:
-        return checkout(clone(instance, kind, mapped), commit)
+        return checkout(clone(instance, kind, mapped, run), commit)
     except Missing as missing:
         raise failed(f"{missing}; nothing has changed.") from None
 
 
-def mains(instance: Instance, kind: str = APPLY) -> tuple[dict[str, str], dict[str, Path]]:
-    """Each mapped Component Repository's `main` on GitHub, and its copy of this kind at it."""
-    commits = {key: main_of(instance, mapped, kind) for key, mapped in instance.components.items()}
+def mains(
+    instance: Instance, kind: str = APPLY, run: str | None = None
+) -> tuple[dict[str, str], dict[str, Path]]:
+    """Each mapped Component Repository's `main` on GitHub, and its copy of this kind at it, or
+    a run's own copy, as a command that takes no run lock reads `main` beside another."""
+    components = instance.components
+    commits = {key: main_of(instance, mapped, kind, run) for key, mapped in components.items()}
     copies = {
-        key: at(instance, kind, instance.components[key], commit) for key, commit in commits.items()
+        key: at(instance, kind, components[key], commit, run) for key, commit in commits.items()
     }
     return commits, copies
+
+
+@contextmanager
+def plan_copies(instance: Instance) -> Iterator[str]:
+    """The kind of the first set of plan copies no other plan holds, held until the block ends; a
+    new set only when every set is held."""
+    for number in itertools.count(1):
+        folder = instance.state / PLAN / str(number)
+        folder.mkdir(parents=True, exist_ok=True)
+        lock = folder / LOCK
+        with held(lock) as taken:
+            if taken:
+                # When it was last taken, which `tidy` measures a set's idleness from.
+                os.utime(lock, (clock.now(), clock.now()))
+                yield f"{PLAN}/{number}"
+                return
+
+
+@contextmanager
+def held(path: Path) -> Iterator[bool]:
+    """Whether this process took the file's exclusive lock, which it holds until the block ends.
+
+    The system releases the lock when the process ends, however it ends, so a crash strands
+    nothing.
+    """
+    with path.open("a+b") as handle:
+        taken = _lock(handle)
+        try:
+            yield taken
+        finally:
+            if taken:
+                _unlock(handle)
+
+
+def _lock(handle: BinaryIO) -> bool:
+    handle.seek(0)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(handle: BinaryIO) -> None:
+    handle.seek(0)
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def preflight_source(instance: Instance, repository: str) -> Path:
@@ -227,36 +303,53 @@ def source(instance: Instance, run: str, repository: str) -> Path:
 
 def tidy(instance: Instance) -> None:
     """Remove every folder of dp-instance's own that nothing uses: a repository's the map no
-    longer holds, each template source a stopped process left and what earlier dp-instance
-    versions built.
+    longer holds, in a set of plan copies no plan holds, every copy of a set but the first that
+    no plan has taken for a day, and what a stopped process left.
 
     What Windows holds open is removed next time.
     """
     copies = {instance.own(APPLY, key).name for key in instance.components}
-    found: list[Path] = [folder for name in RETIRED if (folder := instance.state / name).exists()]
+    found: list[Path] = []
     for kind in OWN:
         folder = instance.state / kind
-        if folder.is_dir():
-            found += [
-                item
-                for item in folder.iterdir()
-                if (_stale(item) if kind == SOURCE else item.name not in copies)
-            ]
+        if not folder.is_dir():
+            continue
+        for item in folder.iterdir():
+            if kind == PLAN and (item / LOCK).is_file():
+                _tidy_plan_copies(item, copies)
+            elif _stale(item) if kind in RUNS_OWN else item.name not in copies:
+                found.append(item)
     for item in found:
         _remove(item)
 
 
-def _stale(source: Path) -> bool:
-    """Whether a run's template sources are older than any prepare or plan runs; one already
-    removed, as by the run that fetched them, isn't."""
+def _tidy_plan_copies(folder: Path, copies: set[str]) -> None:
+    """Remove from a set of plan copies, while no plan holds it, each copy of a repository the map
+    no longer holds, or every copy of a set but the first that no plan has taken for a day.
+
+    The set's folder and lock stay: a plan opening the lock as it went would hold a lock nobody
+    else could see.
+    """
+    lock = folder / LOCK
+    with held(lock) as taken:
+        if taken:
+            idle = folder.name != "1" and _stale(lock)
+            for item in list(folder.iterdir()):
+                if item.name != LOCK and (idle or item.name not in copies):
+                    _remove(item)
+
+
+def _stale(path: Path) -> bool:
+    """Whether a run's own folder, or a set of plan copies' lock, is older than any prepare or plan
+    runs; one already removed, as by the run that fetched it, isn't."""
     try:
-        return clock.now() - source.stat().st_mtime >= SOURCE_SECONDS
+        return clock.now() - path.stat().st_mtime >= RUN_OWN_SECONDS
     except FileNotFoundError:
         return False
 
 
-def remove_sources(folders: Iterable[Path]) -> None:
-    """Remove the template sources a run fetched, as it ends."""
+def remove_own(folders: Iterable[Path]) -> None:
+    """Remove the folders of a run's own, such as its template sources, as it ends."""
     for folder in folders:
         if folder.exists():
             _remove(folder)
@@ -270,3 +363,43 @@ def _remove(item: Path) -> None:
             gitops.remove(item)
     except OSError:
         pass  # what Windows holds open goes next time
+
+
+def ahead(instance: Instance, commits: Mapping[str, str]) -> list[str]:
+    """Each mapped repository whose checkout's `main` holds the `main` GitHub holds and commits
+    after it."""
+    found = []
+    for key, mapped in instance.components.items():
+        own = gitops.git(
+            "rev-parse", "--verify", "--quiet", "refs/heads/main", cwd=mapped.path, check=False
+        )
+        main = commits.get(key)
+        if not own.ok or main is None or own.stdout.strip() == main:
+            continue
+        if has(mapped.path, main) and gitops.reaches(mapped.path, own.stdout.strip(), main):
+            found.append(key)
+    return found
+
+
+def at_checkout(mapped: Mapped, copy: Path) -> str:
+    """The copy at its checkout's `main`, fetched from the checkout; that commit."""
+    gitops.git("fetch", "--quiet", str(mapped.path), "main", cwd=copy)
+    commit = gitops.git("rev-parse", "FETCH_HEAD", cwd=copy).stdout.strip()
+    checkout(copy, commit)
+    return commit
+
+
+def behind(instance: Instance, commits: Mapping[str, str]) -> list[str]:
+    """Each mapped repository whose checkout's `main` lacks the `main` GitHub holds, which the
+    copies read."""
+    found = []
+    for key, mapped in instance.components.items():
+        own = gitops.git(
+            "rev-parse", "--verify", "--quiet", "refs/heads/main", cwd=mapped.path, check=False
+        )
+        main = commits.get(key)
+        if not own.ok or main is None or own.stdout.strip() == main:
+            continue
+        if not has(mapped.path, main) or not gitops.reaches(mapped.path, own.stdout.strip(), main):
+            found.append(gitops.repository_name(mapped.remote))
+    return found

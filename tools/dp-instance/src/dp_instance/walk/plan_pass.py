@@ -5,7 +5,10 @@ plan changes what another reads. Steps start in the platform's order, each only 
 it depends on has ended. What those steps say for their dependents settles whether it starts
 (`_Pass.unplanned`): behind a step with changes it is deferred, left for its turn; behind a
 blocking check that didn't pass it is blocked; behind a step in error it is held. None of those
-three is started. A step in error doesn't end the pass; a refusal does. Each step is shown in
+three is started, but a destroy's check deferred behind a step with changes: it is planned for its
+items, what has to be removed outside the platform, and stays deferred, so a destroy's first plan
+names all that work. What it reads is published by steps destroyed after it, so its items are
+those of its turn. A step in error doesn't end the pass; a refusal does. Each step is shown in
 the platform's order once it and every step before it has ended.
 """
 
@@ -13,7 +16,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -122,12 +126,12 @@ class Planned:
         any other ending."""
         if not self.node.step.check or self.status != NOT_PASSED:
             return None
-        return NOT_PASSED_BLOCKING if self.node.step.blocks else NOT_PASSED_NON_BLOCKING
+        return NOT_PASSED_BLOCKING if self.node.blocks else NOT_PASSED_NON_BLOCKING
 
     @property
     def blocks(self) -> bool:
         """Whether it is a check that blocks and didn't pass."""
-        return self.node.step.check and self.node.step.blocks and self.status == NOT_PASSED
+        return self.node.blocks and self.status == NOT_PASSED
 
     @property
     def found(self) -> tuple[str, ...]:
@@ -234,6 +238,25 @@ def step_plan(decisions: Iterable[dict], summary: str | None) -> str | None:
     if not counted and not outputs:
         return summary
     return _counted(counted, outputs) or summary
+
+
+# How a step's summary says it publishes or withdraws Component Outputs, which its counts show.
+OUTPUT_PARTS = ("publishes its outputs:", "withdraws its outputs:")
+
+
+def applied_said(planned: str | None, applied: str | None, shown: str | None) -> str | None:
+    """What a step's apply says it did that neither its plan's summary nor its line, ``shown``,
+    says already: each part of its summary, between semicolons, past the outputs it publishes
+    or withdraws, or None."""
+    known = {*_parts(planned), *_parts(shown)}
+    told = [
+        part for part in _parts(applied) if part not in known and not part.startswith(OUTPUT_PARTS)
+    ]
+    return "; ".join(told) or None
+
+
+def _parts(summary: str | None) -> list[str]:
+    return [part.strip() for part in (summary or "").split(";") if part.strip()]
 
 
 def shown(decision: dict) -> dict:
@@ -358,6 +381,38 @@ def deferred_behind(node: Node, on: str) -> Planned:
     return Planned(node, DEFERRED, DEFER, started=False, deferred=deferred)
 
 
+def planned_ahead(node: Node, without: Planned | None) -> bool:
+    """Whether a step left for its turn is a destroy's check of work done outside, planned for
+    its items all the same."""
+    return (
+        without is not None
+        and without.status == DEFERRED
+        and node.destroy
+        and node.step.destroy == declaration.ITEMS
+    )
+
+
+def _ahead(start: Callable[[Node], Planned], deferred: Planned) -> Planned:
+    """A destroy's check ``deferred`` behind a step with changes, with the items its plan finds,
+    or, when that plan found none, why: its error, or what the component deferred it behind. A
+    refusal still ends the pass."""
+    found = start(deferred.node)
+    if found.status in (PASSED, NOT_PASSED):
+        why = None
+    elif found.status == DEFERRED:
+        why = f"its component deferred it: {found.waits or 'it said nothing'}"
+    else:
+        why = found.message or f"its plan ended {found.status}"
+    return replace(
+        deferred,
+        started=True,
+        items=found.items if why is None else (),
+        message=why,
+        seconds=found.seconds,
+        refusal=found.refusal,
+    )
+
+
 @dataclass
 class _Pass:
     """One plan pass over a graph: the steps not started yet, those being planned, and how each
@@ -399,12 +454,17 @@ class _Pass:
             if not self.settled(node):
                 continue
             without = self.unplanned(node)
-            if without is not None:
+            if without is not None and not planned_ahead(node, without):
                 self.waiting.remove(node)
                 self.ended[node.id] = without
             elif len(self.running) < STEPS_AT_ONCE:
                 self.waiting.remove(node)
-                self.running[pool.submit(self.start, node)] = node
+                work = (
+                    partial(self.start, node)
+                    if without is None
+                    else partial(_ahead, self.start, without)
+                )
+                self.running[pool.submit(work)] = node
 
     def _show_ready(self) -> None:
         """Show each step, in the platform's order, once it and every step before it has ended."""

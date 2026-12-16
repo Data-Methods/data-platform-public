@@ -4,7 +4,7 @@ It runs every component's preflight at once, from `main`'s code or, with `--to` 
 the target's templates, against its own copies of `origin/main` in
 `.dp-instance/preflight/`.
 It holds no run lock and works signed out and before the state account exists; each preflight
-says what it needs. It writes only its own run record. `initial-deployment plan` runs
+says what it needs. It writes only its own run record. `foundation plan` runs
 Infrastructure's the same way, from the new checkout, before it plans.
 """
 
@@ -18,10 +18,11 @@ from pathlib import Path
 
 from rich.text import Text
 
-from . import declaration, places, targets, template_sources
+from . import active, applied, declaration, listing, places, targets, template_sources
 from .components import Call, Cli, Log, as_finished, built, each
-from .instance import listed_components
-from .manifest import Component, Manifest, Repository
+from .instance import enabled_components, listed_components
+from .listing import Component, Repository
+from .manifest import Manifest
 from .outcome import NO_CHANGES, Result, Stop, failed
 from .record import Record, runs_folder
 from .screen import Block, Line, Screen, duration, outcome_style
@@ -94,12 +95,27 @@ class Preflights:
         self.copies = copies
         self.log = Log(record.log_path)
         self.screen.save_to(self.log.write)
-        # Only the release's components that the instance lists, or those ``only`` names, are
-        # checked.
-        listed = manifest.listed(only if only is not None else listed_components(copies))
-        self.repositories = tuple(item for item in listed.order if item.key in copies)
+        # The components every `steps` read is told are present.
+        self.present = enabled_components(copies)
+        # Only the components a walk takes, or those ``only`` names, are checked.
+        self.listed = only if only is not None else self.walked(listed_components(copies))
+        self.repositories = listing.narrowed(listing.of(copies), self.listed)
         self.sources: dict[str, Path] = {}
         self.started = time.monotonic()
+
+    def walked(self, listed: frozenset[str]) -> frozenset[str]:
+        """The listed components a walk takes: each enabled one, and each listed `enabled: false`
+        that the Component Outputs still register, which a walk destroys.
+
+        The outputs are read only when a component is listed off, and one that can'"'"'t be read
+        stops nothing, so a workstation that can'"'"'t reach them is still checked.
+        """
+        off = listed - self.present
+        if not off:
+            return listed
+        outputs = applied.attempt(self.session.instance, self.copies, self.log)
+        registered = applied.registered(outputs.found) if outputs.found is not None else set()
+        return frozenset(listed - (off - registered))
 
     def footer(self) -> str:
         return duration(time.monotonic() - self.started)
@@ -109,30 +125,34 @@ class Preflights:
 
     def fetch_sources(self) -> None:
         """Fetch every repository's target source at once, for `preflight --to` to run from."""
-        instance, channel = self.session.instance, self.record.data.get("channel")
+        instance = self.session.instance
         keys = [repository.key for repository in self.repositories]
-        template_sources.check_development_keys(
-            instance, self.session.releases, self.manifest, channel, keys
-        )
+        template_sources.check_development_keys(instance, self.manifest, keys)
 
         def fetch(key: str) -> bool:
             folder = places.preflight_source(instance, key)
             self.sources[key] = folder
-            development = template_sources.from_development(
-                self.session.releases, self.manifest, channel, key
-            )
-            return template_sources.fetch(
-                folder, self.copies[key], self.manifest.sources[key], development, key
-            )
+            development = template_sources.from_development(self.manifest, key)
+            commit = self.manifest.templates[key].commit
+            return template_sources.fetch(folder, self.copies[key], commit, development, key)
 
         block = Block("", self.footer)
         block.message = f"Fetching the target source of {len(keys)} repositories at once"
         self.screen.run_live(block, template_sources.fetch_all, keys, fetch)
+        # The target's own components, as its template manifests list them.
+        held = listing.of({key: self.sources[key] for key in keys})
+        self.repositories = listing.narrowed(held, self.listed)
 
     def cli(self, repository: str, command: str) -> Cli:
         """A component's CLI against the repository's copy: from the copy's own code, or from
         the target's source."""
-        return Cli(command, self.copies[repository], self.log, self.sources.get(repository))
+        return Cli(
+            command,
+            self.copies[repository],
+            self.log,
+            self.sources.get(repository),
+            components=self.present,
+        )
 
     def checks(self) -> list[Check]:
         """Each component's preflight, in the release's order, as its declaration names it.
@@ -149,8 +169,8 @@ class Preflights:
         def reader(repository: Repository, command: str) -> Cli:
             source = self.sources.get(repository.key)
             if source is None:
-                return Cli(command, self.copies[repository.key], self.log)
-            return Cli(command, source, self.log, source)
+                return Cli(command, self.copies[repository.key], self.log, components=self.present)
+            return Cli(command, source, self.log, source, components=self.present)
 
         def read(
             job: tuple[Repository, Component],
@@ -327,9 +347,7 @@ class Preflights:
             ),
         )
         screen.run_record(self.relative(self.record.folder) + "/")
-        unlisted = sorted(
-            key for key in instance.components if self.manifest.repository(key) is None
-        )
+        unlisted = sorted(key for key in instance.components if key not in self.manifest.templates)
         if unlisted:
             screen.note(f"Not in this release, left as they are: {', '.join(unlisted)}.")
         screen.emit(
@@ -386,24 +404,22 @@ def preflight(
     instance = session.instance
     # A target is read first: one this dp-instance can't read stops before anything is fetched.
     aimed = targets.target(session.releases, to) if to else None
-    _, copies = places.mains(instance, places.PREFLIGHT)
+    _, copies = session.mains(places.PREFLIGHT)
+    if sources or aimed is None:
+        on, standing = targets.on_main(active.on_main(copies), session.releases)
     if sources:
         # Sources are taken on the manifest `main` is on.
-        recorded = places.records(copies)
-        on = targets.manifest_of(session.releases, recorded, session.stored)
-        aimed = template_sources.on_sources(instance, on, recorded, sources)
+        aimed = template_sources.on_sources(instance, on, places.records(copies), sources)
     if aimed is None:
-        manifest = targets.manifest_of(session.releases, places.records(copies), session.stored)
-        targets.refuse_below(manifest)
-        channel, target, option = None, None, ""
+        manifest = on
+        targets.refuse_older(session.releases, standing)
+        target, option = None, ""
         goal = f"preflight: every component's preflight, from Platform {manifest.platform_version}'s main"
     else:
-        manifest, channel = aimed
-        target, version = targets.label(manifest), manifest.platform_version
-        release = f"{'candidate ' if channel == 'canary' else ''}Platform {version}"
+        manifest = aimed
+        target, release = targets.label(manifest), targets.title(manifest)
         option = f" --to {to}"
         if sources:
-            release = targets.title(manifest)
             option = "".join(f" --source {template}={ref}" for template, ref in sources.items())
         goal = f"preflight: every component's preflight, from {release}'s templates"
     record = Record.new(
@@ -413,9 +429,8 @@ def preflight(
         goal,
         manifest_origin=manifest.origin,
         command=f"dp-instance preflight{option}",
-        channel=channel,
     )
     record.manifest_path.write_text(manifest.text, encoding="utf-8")
     session.name(record)
-    listed = {item.key: copies[item.key] for item in manifest.order if item.key in copies}
+    listed = {key: copies[key] for key in copies if key in manifest.templates}
     return Preflights(session, record, manifest, listed).walk()

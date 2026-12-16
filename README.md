@@ -5,7 +5,6 @@ steps in order, and builds each Platform Upgrade. It shows each plan and asks be
 the platform. It also manages the instance's secrets and template access. Read a command's section before you run it.
 
 - [Release Manifests](platform-releases/README.md): one per Platform Version.
-- [Linux Bastion VM](tools/bastion-vm-linux/README.md): a private Linux VM for platform work.
 
 ## Requirements
 
@@ -19,6 +18,11 @@ the platform. It also manages the instance's secrets and template access. Read a
 - The Azure rights to deploy the platform.
 - The GitHub CLI signed in (`gh auth login`, then `gh auth setup-git`), a Git user name and email,
   and your GitHub account in the instance's Platform Operators team.
+- Outbound TCP port 443 to `github.com` and to `ssh.github.com`. Template access is SSH to
+  `ssh.github.com` on port 443, so that traffic must pass as SSH, without HTTPS inspection or
+  proxying. Port 22 isn't used. The first template access at a terminal asks you to confirm
+  `github.com`'s key; its ED25519 fingerprint is
+  `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`.
 
 ## Install
 
@@ -29,9 +33,14 @@ uv tool install --reinstall "git+https://github.com/Data-Methods/data-platform-p
 uv tool update-shell
 ```
 
+On a Windows machine that blocks the installed `dp-instance.exe`, its environment's python runs it: in Git Bash
+`"$(uv tool dir)/dp-instance/Scripts/python.exe" -m dp_instance <command>`, in PowerShell
+`& "$(uv tool dir)/dp-instance/Scripts/python.exe" -m dp_instance <command>` (`bin/python` on Linux and macOS).
+
 `dp-instance self update` installs the `dp-instance` a Release Manifest names: in an instance
 folder, that of the Platform Version Infrastructure's `main` records; elsewhere, the newest
-published. `dp-instance self update --to <version>` reads the release named instead. On Windows
+published. `dp-instance self update --to <version>` reads the release named instead, and
+`--to <file>` a Candidate Manifest. On Windows
 the install runs once the command ends: wait until the install log it names says it's installed.
 
 Each release names its `dp-instance`. When a release needs another, a command stops before it
@@ -66,28 +75,31 @@ A new instance starts with the Infrastructure template.
 
 ```bash
 dp-instance template-access setup data-platform-infrastructure --instance <key>
-dp-instance initial-deployment init --repository <URL>
-dp-instance initial-deployment plan
-dp-instance initial-deployment apply
+dp-instance foundation init --repository <URL>
+dp-instance foundation plan
+dp-instance foundation apply
 ```
 
 1. `template-access setup` creates the instance's key for the template and prints a request. Send
    it to Data Methods and wait until the key is registered.
-2. In a new, empty folder that no sync client manages, `initial-deployment init --repository`
+2. In a new, empty folder that no sync client manages, `foundation init --repository`
    takes the instance's own repository on GitHub, `https://<host>/<owner>/<name>`, which must
-   have no commit yet: the platform adopts it only while it is empty. It gets the template into a
-   checkout named after that repository, at the newest published Platform Version or the release
+   have no commit yet, or be one a teardown kept for this instance: its `main` names the instance,
+   the repository and the template, at the target Platform Version or an older one. It refuses any
+   other. It gets the template into a checkout named after that repository, at the newest published Platform Version or the release
    `--to` names, sets the repository as its `origin`, copies the template's sample
    configuration into its `config/`, with the repository's address, commits that on `main` as the
    baseline and writes the repository map. Set each value there and commit it: the instance's
-   configuration is the commits after the baseline.
-3. `initial-deployment plan` runs Infrastructure's preflight from the new checkout and stops there
+   configuration is the commits after the baseline. On a kept repository, the baseline is one
+   commit on top of its `main`, which keeps its `config/`, and the apply takes the repository up
+   again.
+3. `foundation plan` runs Infrastructure's preflight from the new checkout and stops there
    when it doesn't pass, as with configuration that isn't committed. It then plans Infrastructure's steps, six at a time, through the one its
    initial deployment ends at, `first-push`: the steps before `state-move` with local state, the
    checks they need, and the move of the state into its account. The steps after the move are
    listed by name, planned in their turn. It shows the plan as `dp-instance plan` does and changes
    nothing. It finds the checkout by its template source record, in or under the current folder.
-4. `initial-deployment apply` shows the plan the same way and asks once, as `dp-instance apply`
+4. `foundation apply` shows the plan the same way and asks once, as `dp-instance apply`
    asks, then applies exactly the plan approved. A step planned in its turn is covered by the
    opening `y` unless it destroys or replaces, which is asked about alone. A check that blocks can
    stop for outside work, such as the network team's: its file says what is needed; at a terminal,
@@ -97,7 +109,8 @@ dp-instance initial-deployment apply
    `platform-runs` container, takes the run lock and goes on to `first-push`, which pushes `main`.
    A check there stops for the Repository Admin App: store its credential with `dp-instance secret
    set github-repository-admin-app-credentials`, then run `apply` again, which walks only the
-   steps after the move. Once the initial deployment is finished, it keeps this workstation's
+   steps after the move, and refuses, naming them, when every one is switched off. Once the
+   initial deployment is finished, it keeps this workstation's
    template keys in the Platform Infrastructure Key Vault.
 6. `dp-instance apply` deploys everything else and creates each other repository on GitHub.
 
@@ -117,9 +130,18 @@ configuration, and commit it to its `main`. Then make the config change that add
 any other: the apply creates the repository and pushes `main`. Until GitHub has that `main`, no
 branch of the new repository is planned or applied.
 
-`dp-instance` works only on the components `components.json` lists. `plan` and `apply` note a
-component that is deployed but missing from the list: nothing manages it until its entry is
-back.
+A repository a destroy kept for this instance, whose `main` names the instance and the component,
+is taken up again: the template goes on top of its `main` as one commit, its `config/` kept, and
+the apply adopts it. Until the component is registered, `plan` and `apply` read the checkout's
+`main` when it is ahead of GitHub's, and `first-push` fast-forwards GitHub's to it. A repository
+with commits that doesn't name them, whose record names no Platform Version, or that is at a
+newer Platform Version than the instance's, is refused.
+
+`dp-instance` works only on the components `components.json` lists. `plan` and `apply` refuse a
+component that is deployed but missing from the list: list it with `"enabled": false` to destroy
+it, or `true` to keep it. A component listed `enabled: false` plans nothing forward: the others
+apply without it, then its steps' destroys come at the end, newest first, and its record leaves the
+Component Outputs. An enabled component that requires it is refused, naming both.
 
 ## Commands
 
@@ -140,7 +162,9 @@ dp-instance plan --component <key>           # plan one component's steps alone
 dp-instance apply                            # plan every step, ask, then apply main as merged on GitHub
 dp-instance apply --component <key>          # plan and apply one component's steps alone
 dp-instance apply --step <repo/component/step>         # plan and apply one step alone
-dp-instance initial-deployment init|plan|apply         # deploy a new instance's Terraform state account
+dp-instance destroy --step <name> | --component <key> | --instance   # destroy steps, components or the instance
+dp-instance foundation init|plan|apply         # deploy a new instance's Terraform state account
+dp-instance foundation destroy                # remove the Foundation, last
 dp-instance component init <template> --repository <URL>   # get a joining component's template, and list it
 dp-instance template-access setup|check      # set up or check this workstation's template access
 dp-instance vscode                           # keep .dp-instance out of VS Code's repository list
@@ -153,6 +177,12 @@ dp-instance self update [--to <version>]     # install the dp-instance a Release
 dp-instance --version                        # the installed dp-instance version
 ```
 
+```text
+$ dp-instance --version
+dp-instance 12.0.0                                    # a published release's
+dp-instance 12.0.0 (1a2b3c4, unpublished)             # a candidate's, from the Development Repository
+```
+
 A command's first line names the instance. Its second says what the platform runs, such as
 `Platform 2026.9.0`, from what each component applied: where it stands and where it
 is going while an upgrade is part applied, such as `Platform 2026.8.0, upgrading to 2026.9.0`, or
@@ -160,7 +190,22 @@ is going while an upgrade is part applied, such as `Platform 2026.8.0, upgrading
 the release it goes to when the line above doesn't end with it. `preflight` and the commands that
 work on no release don't say what the platform runs.
 
-`dp-instance status` says where the instance stands. While another command holds the run lock,
+`dp-instance status` names the Platform Version the instance's repositories record on `main`, under
+`On main:`, when it isn't what the platform runs:
+
+```text
+Platform 2026.11.0
+Platform 2026.11.0-rc.3                               # a candidate
+Platform 2026.11.0-rc.3, published as 2026.11.0       # a candidate that became the release unchanged
+Platform 2026.10.0, upgrading to 2026.11.0            # an upgrade merged in part
+```
+
+A candidate is a pre-release of its Platform Version: `2026.11.0-rc.1`, `2026.11.0-rc.2`, then
+the release, `2026.11.0`, at the same commits. Its branch is `platform-2026.11.0-rc.2`. A
+template on a source shows under Sources: `data-platform-iot at 1a2b3c4, from feature/xyz; the
+release has 5d6e7f8 (1.0.37)`.
+
+It says where the instance stands. While another command holds the run lock,
 it says what the platform ran as that command started, and that `dp-instance unlock <run>` clears
 the lock, for if that command hangs. It lists what is merged and not applied; under `Open pull
 requests:`, each open pull request of a `platform-` branch, with who opened it. `Left to apply:` names the components
@@ -196,11 +241,11 @@ the platform applied that repository, however it was merged, so merges can be ba
 and its access. It runs them with `main`'s code, or with `--to <version>` with that
 release's templates, before you prepare it. It changes nothing and holds no run lock, so it runs beside any
 command, signed out or before the state account exists. `prepare`, `plan` and `apply` run no
-preflight; `initial-deployment plan` runs Infrastructure's.
+preflight; `foundation plan` runs Infrastructure's.
 
-On an instance below Platform 2026.9.0, every command that reads the instance's release stops and
-names the install of dp-instance 8.0.0, which upgrades it, then `dp-instance prepare --to
-2026.9.0`.
+When the release an instance is on has a manifest for an earlier `dp-instance`, every command
+that reads it stops and names `dp-instance self update --to <version>`, which installs the one
+that upgrades it.
 
 ## Make a Change
 
@@ -225,8 +270,8 @@ at `main`. `plan` and `apply` take `--component <key>` or `--step <name>` to nar
 
 - **Yours** are ordinary git: configuration in the instance's repositories.
 - **`dp-instance`'s** are named from the target: `platform-<version>` for an upgrade, one open per
-  repository. You review and merge their pull requests and never commit to them: a commit there that `dp-instance` didn't
-  write stops `prepare` before any push.
+  repository. You review and merge their pull requests. A person commits only values under `config/` to a
+  `platform-` branch, and `prepare` keeps those commits; any other commit there stops `prepare` before any push.
 
 ### A Configuration Change
 
@@ -260,16 +305,20 @@ dp-instance plan                             # ends with no changes
 Run `prepare --to <version>` for the next required stop once `main` is applied; its release notes
 say what changed.
 
-`prepare` builds in its own copy of each repository, from `main` as GitHub holds it, in each
-repository whose template commit the target changes: the repository's `upgrade`, then each of its
-components' `migrate`, committing what each wrote. It names each file restored over your edit, or
-removed with it, then each repository's commits and the files it changes. With `--open-prs` it
-pushes the branch and opens one pull request per repository, or updates those open. It closes
-your own open pull request of another `platform-` branch in each repository it pushes to, and of
-its own branch in a repository the target leaves as it is. Running it again
-updates them. It runs no step and plans nothing. While a Platform Upgrade is merged in part,
-`plan` and `apply` stop, naming it: merge its remaining pull requests, or run its `prepare …
---open-prs` again, which builds the rest.
+`prepare` builds in its own copy of each repository, from `main` as GitHub holds it: the
+repository's `upgrade`, which rewrites its record to name the target even where its template
+commit is the same, then each of its components' `migrate`, committing what each wrote. It
+names each file restored over your edit, or removed with it, then each repository's commits and
+the files it changes. With `--open-prs` it pushes the branch and opens one pull request per
+repository, or updates those open. It closes your own open pull request of another `platform-`
+branch in each repository it pushes to, and of its own branch in a repository the target leaves
+as it is. Running it again updates them. It runs no step and plans nothing. While a Platform
+Upgrade is merged in part, `plan` and `apply` stop, naming it: merge its remaining pull requests,
+or run its `prepare … --open-prs` again, which builds the rest.
+
+When a release leaves out a template the instance has, `prepare --to` stops until its components
+are switched off with `enabled: false` and applied on the current release, their entries deleted
+from `components.json` and `dp-instance setup` run. Its repository is left as it is.
 
 ### A Component Joining
 
@@ -438,12 +487,14 @@ on meanwhile. One that can't pass its checks can be closed: the next apply opens
 
 `dp-instance plan --component <key>` plans one component's steps alone, and `dp-instance apply
 --component <key>` plans and applies them. The key is the component's in
-`config/infrastructure/components.json`, such as `datahub`. A key the list doesn't hold, or a
-component not deployed yet, is refused, listing the keys it takes.
+`config/infrastructure/components.json` as enabled, such as `datahub`, deployed or not, as after
+`destroy --component`. A key the list doesn't hold is refused, listing the keys it takes, and so
+is one listed `enabled: false` that isn't registered.
 
 The component's steps read what the components before it have published, and none of theirs is
-planned. A step whose input isn't published ends in error. A line names each component it reads
-from whose applied commit isn't `main`'s, and each one recorded as behind an output:
+planned. A step whose input isn't published ends in error, naming the component to publish it. A
+line names each component it reads from whose applied commit isn't `main`'s, and each one
+recorded as behind an output:
 
 ```text
 datahub reads infrastructure, applied at 1a2b3c4, behind main; planned against what it has published.
@@ -476,6 +527,88 @@ lock names the step.
 
 `plan --step` and `apply --step` also take a step's name alone, as `--step cluster`, when only one
 step of the instance has it; a name several steps have is refused, listing their full names.
+
+## Destroy
+
+`dp-instance destroy` removes what the platform made, newest first. It takes one of:
+
+```text
+dp-instance destroy --step kubernetes [--step ...]
+dp-instance destroy --component datahub [--component ...]
+dp-instance destroy --instance
+```
+
+- `--step NAME` destroys that step: its full name, `repository/component/step`, or its name alone
+  when only one step has it, as `plan` and `apply` take it. A Foundation step is refused: only
+  `foundation destroy` removes it.
+- `--component KEY` destroys every step of the component but its Foundation steps, and removes its
+  record from the Component Outputs. Its Component Repository and each Managed Repository it made
+  stay on GitHub with their content, forgotten: the next apply takes them up again. It is refused,
+  before anything
+  is planned, while another deployed component reads its outputs, naming each and the command that
+  destroys them with it. When each such read is declared not required, through a dependency the
+  reader declares optional, and no component listed enabled requires it, it also says to list the
+  component `enabled: false` in `components.json`, which its readers run without.
+- `--instance` destroys every component, and every Infrastructure step but the Foundation's: the
+  resource group, network, state account, Platform Infrastructure Key Vault, repository and access.
+  It doesn't destroy a step its configuration switches off.
+
+`--step` and `--component` may be given together. It plans each step's destroy, shows every
+destroy in one list with each step left standing that reads what it would destroy, and asks once.
+Nothing is destroyed before you answer. A step left standing that reads a destroyed output fails
+its next plan until what it reads comes back, or is destroyed too.
+
+```text
+Left standing, these read what it destroys:
+- data-platform-infrastructure/data-engineering/state-databases: infrastructure/postgres_server
+- data-platform-infrastructure/datahub/database: infrastructure/postgres_server
+```
+
+`--auto-approve --approve-destroys` answers yes without a terminal, as on `apply`;
+`--approve-destroys` alone is refused.
+
+It refuses while an upgrade is merged in part, and before the initial deployment has moved the
+Terraform state into its account. It takes the run lock, as `apply` does.
+
+A check whose outside work the destroy undoes, such as the hub's DNS records, stops the destroy
+where it falls and lists that work, as an apply's check does, even one that doesn't block an
+apply: the destroys after it would fail; `r` runs it again once it is done. The first plan lists
+the work of every such check: those due now, and under `Deferred checks, not passed as things
+stand, due in their turn:` each one due later, with the step it goes after. A check that couldn't
+be planned ahead says why, such as its error, and where the run log is. Prepare all of the work at
+once, but do each part only when its check stops the destroy: the destroys before a check may
+still need what it removes, such as a name the workstation resolves.
+
+### The Foundation
+
+```text
+dp-instance foundation destroy
+```
+
+`foundation destroy` removes the Foundation once nothing else is deployed. It refuses, naming what
+is left and the command to run first, `dp-instance destroy --instance`, while any component other
+than Infrastructure is registered in the Component Outputs or a step of Infrastructure outside the
+Foundation publishes outputs. It destroys the Foundation's steps after the move while the state
+is still in its account, then moves the Terraform state back into the checkout, the reverse of
+`state-move`, releases the run lock, which is in the state account, and destroys the steps before
+the move, newest first, each through its own destroy: the Key Vaults' purges the
+deleted vaults. It plans, shows and asks as `destroy` does, with the same approvals. Stopped part
+way, run it again: once the state is back in the checkout it destroys only what is left.
+
+The Client Infrastructure Repository stays on GitHub with its content, forgotten; its rulesets
+are deleted. `foundation init` and `foundation apply` take it up again.
+
+To remove a component for good, set its `enabled` to `false` in
+`config/infrastructure/components.json` and apply: its readers are planned without it first,
+then it is destroyed.
+
+Once an instance runs no component of a template, Data Methods revokes its access to that
+template. Then delete the template's read key from the Platform Infrastructure Key Vault, the
+secret `dm-template-read-<template>`.
+
+Coming back is `dp-instance apply`, with the configuration unchanged. A name Azure still holds,
+such as a PostgreSQL server's for 5 days, means waiting or choosing a new name in the
+configuration.
 
 ## Several Operators
 
@@ -548,12 +681,12 @@ holds the rights; how to do the work is that system's own process.
 
 ## The Run Lock
 
-`apply`, `component init`, `initial-deployment apply` and the `secret` commands hold the
+`apply`, `component init`, `foundation apply` and the `secret` commands hold the
 instance's run lock while they run. At a terminal they wait while another command holds it, naming who and since
 when; without one, or with `--json`, they refuse. The `secret` commands don't wait: at a terminal
 they ask whether to go on beside it, and `secret set` with every field given goes on without
 asking, so it can answer an apply that waits for a value.
-They all refuse before the state account exists, naming `dp-instance initial-deployment apply`. With no
+They all refuse before the state account exists, naming `dp-instance foundation apply`. With no
 `platform-runs` container in the account, they and `unlock` refuse, naming the container and the
 account and giving the `az storage container create` command that creates it. `status` holds the
 lock only while it reads; the other commands, `prepare` and `plan` among them, hold none. A command that crashes releases the lock

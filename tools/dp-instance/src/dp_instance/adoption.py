@@ -3,20 +3,18 @@
 A component that maintains a Managed Repository answers `repo adoption --json`, which asks
 GitHub alone and writes nothing; one that maintains none answers with wrong usage and is passed
 over. People merge and release an Adoption PR on their own timing, outside any run, so its state
-is read fresh each time. Every component is asked at once, from the commands the release's
+is read fresh each time. Every component is asked at once, from the commands its template
 manifest names, and no declaration is read, so an older release's code answers too.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
-from . import gitops
+from . import gitops, listing
 from .components import Call, Cli, Log, built, each, usage
 from .instance import Instance, listed_components
-from .manifest import Manifest
-from .membership import Membership
 from .outcome import failed
 
 # The `repo adoption --json` schemas this dp-instance reads.
@@ -28,7 +26,6 @@ ADOPTION = ("repo", "adoption", "--json")
 
 def _clis(
     instance: Instance,
-    manifest: Manifest,
     places: dict[str, Path] | None,
     deployed: Collection[str] | None,
 ) -> list[Cli]:
@@ -39,8 +36,7 @@ def _clis(
     }
     return [
         Cli(component.command, folders[repository.key], Log(None))
-        for repository in manifest.listed(listed_components(folders)).order
-        if repository.key in folders
+        for repository in listing.narrowed(listing.of(folders), listed_components(folders))
         for component in repository.components
         if deployed is None or component.key in deployed
     ]
@@ -61,7 +57,6 @@ def _document(found: dict, command: str) -> list:
 
 def read(
     instance: Instance,
-    manifest: Manifest,
     places: dict[str, Path] | None = None,
     deployed: Collection[str] | None = None,
 ) -> list[dict]:
@@ -71,7 +66,7 @@ def read(
     ``deployed``, when given, names the components a walk has deployed: one that isn't has no
     Managed Repository yet, and may not answer before its upstream outputs are published.
     """
-    clis = _clis(instance, manifest, places, deployed)
+    clis = _clis(instance, places, deployed)
     if not clis:
         return []
 
@@ -108,33 +103,19 @@ def outstanding(found: list[dict]) -> list[dict]:
     return [item for item in found if item.get("state") in OUTSTANDING]
 
 
-def reported(instance: Instance, pull_requests: dict[str, str | None]) -> list[dict]:
-    """Each Adoption PR a run's steps reported and left open, in the last state a step reported.
-
-    Any pull request in a Managed Repository the Membership List names counts as its Adoption
-    PR, whichever component maintains it.
-    """
-    infrastructure = instance.infrastructure
-    if infrastructure is None or not pull_requests:
-        return []
-    managed = Membership.read(infrastructure.path).managed
-    found = []
-    for url, state in pull_requests.items():
-        repository = gitops.pull_request_repository(url)
-        address = next(
-            (item for item in managed if repository and gitops.same_repository(item, repository)),
-            None,
-        )
-        if address is not None and state != "closed":
-            found.append(
-                {
-                    "repository": gitops.repository_name(address),
-                    "managed_by": managed[address],
-                    "url": url,
-                    "state": state,
-                }
-            )
-    return found
+def reported(found: Mapping[str, tuple[str, str | None]]) -> list[dict]:
+    """Each Adoption PR a run's adoption steps reported and left open, by the component whose
+    step reported it, in the last state reported."""
+    return [
+        {
+            "repository": gitops.repository_name(repository),
+            "managed_by": component,
+            "url": url,
+            "state": state,
+        }
+        for url, (component, state) in found.items()
+        if state != "closed" and (repository := gitops.pull_request_repository(url)) is not None
+    ]
 
 
 def left(item: dict) -> str:

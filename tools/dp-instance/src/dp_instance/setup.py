@@ -23,7 +23,7 @@ from pathlib import Path
 
 from rich.text import Text
 
-from . import gitops, shared, synced
+from . import gitops, places, shared, synced
 from .instance import (
     COMPONENTS,
     INFRASTRUCTURE,
@@ -40,6 +40,8 @@ from .screen import Screen, grouped
 
 # What GitHub answers for a repository it doesn't hold, or one this sign-in can't read.
 NOT_FOUND = re.compile(r"Repository not found|repository '[^']*' not found", re.IGNORECASE)
+# Where setup reads the Membership List: `main` as GitHub holds it.
+MAIN = "refs/remotes/origin/main"
 
 
 @dataclass
@@ -108,16 +110,29 @@ class Named:
     keys: list[str]
 
 
-def _listed(found: Found) -> tuple[Named | None, str | None]:
-    """The repositories the Membership List names, or None and why it can't be read."""
+def _listed(screen: Screen, found: Found) -> tuple[Named | None, str | None]:
+    """The repositories the Membership List names on `main` as GitHub holds it and in the
+    checkout, or None and why it can't be read. A checkout behind `main` is said, since its files
+    are what a person reads."""
     paths = found.components.get(INFRASTRUCTURE) or []
     if len(paths) != 1:
         return None, "no single Client Infrastructure Repository to read it in"
-    if not (paths[0] / COMPONENTS).is_file():
+    checkout = paths[0]
+    with screen.busy("Fetching the Client Infrastructure Repository's main"):
+        gitops.remote_git("fetch", "--quiet", "origin", cwd=checkout, answer=lambda _: True)
+    revision = MAIN if places.fetched_before(checkout) else None
+    if revision is not None and not gitops.reaches(checkout, "HEAD", MAIN):
+        name = gitops.repository_name(gitops.origin(checkout) or str(checkout))
+        screen.note(f"Your checkout of {name} is behind main; run git pull.", "orange1")
+    # The checkout's own list counts too: `component init` lists a joining component there first.
+    held: list[str | None] = [None] if (checkout / COMPONENTS).is_file() else []
+    if revision is not None and gitops.show(checkout, revision, COMPONENTS) is not None:
+        held.append(revision)
+    if not held:
         return None, f"the Client Infrastructure Repository holds no {COMPONENTS}"
-    listed = Membership.read(paths[0])
-    listed.separate()
-    return Named(listed.repositories, sorted(listed.members)), None
+    lists = [Membership.read(checkout, item) for item in held]
+    repositories = sorted({url for item in lists for url in item.repositories})
+    return Named(repositories, sorted({key for item in lists for key in item.members})), None
 
 
 def clone(screen: Screen, root: Path, url: str) -> Path | None:
@@ -196,16 +211,17 @@ def _check(
     return found, loose
 
 
-def compare(named: Named, components: list[Mapped]) -> Compared:
-    """Compare the Component Repositories checked out here with those the instance names. A
-    checkout nothing names is noted but doesn't stop the map being written."""
+def compare(named: Named, components: list[Mapped]) -> tuple[Compared, list[Mapped]]:
+    """Compare the Component Repositories checked out here with those the instance names, and
+    give back the checkouts it names. A checkout nothing names is noted and left out of the map,
+    as a template's repository is once its components are destroyed and their entries deleted."""
     compared = Compared()
-    _, unnamed = _check(named.components, components, compared)
+    found, unnamed = _check(named.components, components, compared)
     compared.unlisted = [
-        f"{item.stored}: {item.remote} isn't a repository the instance lists yet"
+        f"{item.stored}: {item.remote} holds no component the instance lists, so it isn't mapped"
         for item in unnamed
     ]
-    return compared
+    return compared, [item for item in components if item not in unnamed]
 
 
 def _start_from(screen: Screen, root: Path, found: Found, repository: str) -> None:
@@ -441,7 +457,7 @@ def setup(start: Path, screen: Screen, repository: str | None = None) -> Result:
             "Repository: setup clones it here, then every other repository it lists.",
             folder=str(root),
         )
-    named, unread = _listed(found)
+    named, unread = _listed(screen, found)
     cloned = _clone_missing(screen, root, named, found) if named is not None else []
     if cloned:
         found = scan(root, existing)
@@ -450,7 +466,7 @@ def setup(start: Path, screen: Screen, repository: str | None = None) -> Result:
     screen.header(*([key] if key else []))
     compared = Compared()
     if named is not None:
-        compared = compare(named, repositories)
+        compared, repositories = compare(named, repositories)
         problems += _incomplete(root, named, found)
     survey = Survey(key, repositories, cloned, named, unread, compared, problems)
     _show(screen, survey)

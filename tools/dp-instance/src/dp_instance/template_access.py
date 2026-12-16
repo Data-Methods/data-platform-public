@@ -2,9 +2,9 @@
 
 `setup` restores or creates the key, keeps its copy in the Platform Infrastructure Key Vault the
 Client Infrastructure Repository's configuration names, and writes the SSH host alias
-`<instance>-<template>`; `check` confirms them and that Git reaches each template through its
-alias. A template's development repository can have a key of its own, `<template>-dev`, which
-`setup --development` sets up.
+`<instance>-<template>`, which reaches GitHub's SSH at ssh.github.com on port 443; `check`
+confirms them and that Git reaches each template through its alias. A template's development
+repository can have a key of its own, `<template>-dev`, which `setup --development` sets up.
 
 Git's `insteadOf` rules for the aliases reach only the commands dp-instance starts, so a checkout
 of a template's own repository keeps its own access. The private key is never shown, and passes
@@ -45,6 +45,10 @@ TEMPLATES = "https://github.com/Data-Methods"
 # Said at a first access, since nothing here can see a key held on another workstation.
 # The stop reason for a Git whose ssh doesn't read the template access aliases.
 SSH_COMMAND = "ssh-command"
+# The stop reason for a network that blocks GitHub's SSH, which only its administrators fix.
+NETWORK = "network"
+# The stop reason for GitHub's host key not yet in known_hosts, confirmed once at a terminal.
+HOST_KEY = "host-key"
 ELSEWHERE = (
     "If this instance's key is already on another workstation, run dp-instance template-access setup "
     "there instead, which stores it in the vault, so no new key needs registering"
@@ -69,6 +73,11 @@ def _key(value: str, label: str) -> str:
 def ssh_root() -> Path:
     """Every instance's template access keys on this workstation, in `<instance>/<template>/`."""
     return Path.home() / ".ssh" / "data-platform"
+
+
+def managed_config() -> Path:
+    """The SSH configuration dp-instance writes, one `Host` per key on this workstation."""
+    return ssh_root() / "template-access.conf"
 
 
 def key_folders() -> list[tuple[str, str]]:
@@ -102,7 +111,7 @@ class Access:
 
     @property
     def managed_config(self) -> Path:
-        return self.ssh_root / "template-access.conf"
+        return managed_config()
 
     @property
     def include(self) -> str:
@@ -457,9 +466,9 @@ def _posix(path: str | Path) -> str:
     return text.casefold() if sys.platform == "win32" else text
 
 
-def update_managed_config(access: Access) -> None:
-    """Rewrite the managed SSH configuration whole: one `Host` per key on this workstation, each
-    using only its key."""
+def managed_text() -> str:
+    """The managed SSH configuration: one `Host` per key on this workstation, each using only its
+    key."""
     lines = ["# Managed by dp-instance template-access. Do not edit by hand."]
     for instance, template in key_folders():
         entry = Access(instance, template)
@@ -467,12 +476,34 @@ def update_managed_config(access: Access) -> None:
             lines += [
                 "",
                 f"Host {entry.alias}",
-                "    HostName github.com",
+                f"    HostName {gitops.TEMPLATE_HOST}",
+                f"    Port {gitops.TEMPLATE_PORT}",
+                f"    HostKeyAlias {gitops.TEMPLATE_HOST_KEY}",
+                f"    ConnectTimeout {gitops.TEMPLATE_CONNECT_TIMEOUT}",
                 "    User git",
                 f"    IdentityFile {entry.identity}",
                 "    IdentitiesOnly yes",
             ]
-    write_atomically(access.managed_config, "\n".join(lines) + "\n", private=True)
+    return "\n".join(lines) + "\n"
+
+
+def update_managed_config() -> None:
+    """Rewrite the managed SSH configuration whole."""
+    write_atomically(managed_config(), managed_text(), private=True)
+
+
+def refresh_managed_config() -> None:
+    """Rewrite the managed SSH configuration when this workstation has one that differs from what
+    this dp-instance writes. Every command does this first, so the first template fetch after an
+    upgrade of dp-instance already reaches GitHub the way it does."""
+    path = managed_config()
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8") != managed_text():
+            update_managed_config()
+    except OSError as error:
+        raise failed(
+            f"Couldn't rewrite the template access SSH configuration {path}: {error}"
+        ) from None
 
 
 def effective_problem(access: Access, config: Path) -> str | None:
@@ -487,13 +518,16 @@ def effective_problem(access: Access, config: Path) -> str | None:
             values.setdefault(name.lower(), []).append(value.strip())
     identities = [_posix(item) for item in values.get("identityfile", [])]
     if (
-        values.get("hostname", [""])[0] != "github.com"
+        values.get("hostname", [""])[0] != gitops.TEMPLATE_HOST
+        or values.get("port", [""])[0] != str(gitops.TEMPLATE_PORT)
+        or values.get("hostkeyalias", [""])[0] != gitops.TEMPLATE_HOST_KEY
         or values.get("user", [""])[0] != "git"
         or values.get("identitiesonly", [""])[0] != "yes"
         or identities != [_posix(access.identity)]
     ):
         return (
-            f"the effective SSH configuration for {access.alias} doesn't use only its dedicated key"
+            f"the effective SSH configuration for {access.alias} doesn't reach "
+            f"{gitops.TEMPLATE_HOST} on port {gitops.TEMPLATE_PORT} with only its dedicated key"
         )
     return None
 
@@ -664,7 +698,12 @@ def reach(access: Access, url: str) -> str:
             ),
             reason=SSH_COMMAND,
         )
-    raise failed(f"{url} doesn't answer: {found.first_error_line()}")
+    message = gitops.explained(f"{url} doesn't answer: {found.first_error_line()}", found.stderr)
+    if gitops.host_key_unconfirmed(found.stderr):
+        raise Stop("failed", message, reason=HOST_KEY)
+    if gitops.TEMPLATE_BLOCKED.search(found.stderr):
+        raise Stop("failed", message, reason=NETWORK)
+    raise failed(message)
 
 
 # Commands ---------------------------------------------------------------------------------
@@ -870,8 +909,8 @@ def store(screen: Screen, start: Path, instance: str) -> None:
 
 
 def _every_template(start: Path, key: str, key_vault: str | None) -> list[str]:
-    """Every template the repository map holds, for a setup that names none; the vault to restore
-    them from must exist."""
+    """Every template the repository map holds, but for a template whose every component is listed
+    `enabled: false`, for a setup that names none; the vault to restore them from must exist."""
     if not key_vault:
         raise failed(
             "Name a template, or run this in the instance folder once .dp-instance/repositories.json maps "
@@ -879,7 +918,8 @@ def _every_template(start: Path, key: str, key_vault: str | None) -> list[str]:
             f"Infrastructure Repository, whose {FOUNDATION.as_posix()} names the Platform Infrastructure "
             "Key Vault to restore every template's key from."
         )
-    templates = _mapped_templates(start)
+    removed = _removed_templates(start)
+    templates = [name for name in _mapped_templates(start) if name not in removed]
     if not templates:
         raise failed(
             "Name a template, or run this in a mapped instance folder: .dp-instance/repositories.json names "
@@ -958,7 +998,7 @@ def _set_up(
     finally:
         if copy is not None:
             copy.unlink(missing_ok=True)
-    update_managed_config(access)
+    update_managed_config()
     ensure_include(access)
     report = Report(
         access,
@@ -1120,13 +1160,27 @@ def template_url(template: str) -> str:
     return f"{TEMPLATES}/{base}-template{suffix}.git"
 
 
-def _listed_templates(start: Path) -> set[str]:
-    """The templates the Membership List names, in the Client Infrastructure Repository
-    `_infrastructure` finds; none without one."""
+def _listed(start: Path) -> list[dict]:
+    """The Membership List's entries, in the Client Infrastructure Repository `_infrastructure`
+    finds; none without one."""
     infrastructure = _infrastructure(start.resolve())
     if infrastructure is None or not (infrastructure / COMPONENTS).is_file():
-        return set()
-    return {member["template"] for member in membership.members(infrastructure).values()}
+        return []
+    return list(membership.members(infrastructure).values())
+
+
+def _listed_templates(start: Path) -> set[str]:
+    """The templates the Membership List names."""
+    return {member["template"] for member in _listed(start)}
+
+
+def _removed_templates(start: Path) -> set[str]:
+    """The templates whose every component the Membership List lists `enabled: false`: the
+    instance runs nothing of them, so their access is revoked."""
+    listed = _listed(start)
+    templates = {member["template"] for member in listed}
+    running = {member["template"] for member in listed if member.get("enabled") is not False}
+    return templates - running
 
 
 def _mapped_templates(start: Path) -> list[str]:
@@ -1194,13 +1248,15 @@ class _Checked:
 
 def _templates(start: Path, key: str, template: str | None) -> list[str]:
     """The template named, else every one with a key here, and the key the instance reads each
-    mapped or listed template with."""
+    mapped or listed template with, but for a template whose every component is listed
+    `enabled: false`."""
     if template:
         return [_key(template, "Template Repository Key")]
     local = {name for instance, name in key_folders() if instance == key}
     members = set(_mapped_templates(start)) | _listed_templates(start)
     read = {name + (DEVELOPMENT if _on_candidate(start, name) else "") for name in members}
-    return sorted(local | read)
+    removed = _removed_templates(start)
+    return sorted(name for name in local | read if name.removesuffix(DEVELOPMENT) not in removed)
 
 
 def _reached(start: Path, key: str, templates: list[str]) -> dict[str, list[str]]:
@@ -1301,13 +1357,19 @@ def _check_template(
     if problem:
         checked.fail("SSH:", problem)
     else:
-        checked.checks.append(("SSH:", f"{access.alias} uses only its dedicated key"))
+        checked.checks.append(
+            (
+                "SSH:",
+                f"{access.alias} reaches {gitops.TEMPLATE_HOST} on port {gitops.TEMPLATE_PORT} "
+                "with only its dedicated key",
+            )
+        )
     for url in urls if access.private.is_file() else ():
         try:
             checked.checks.append(("Reach:", reach(access, url)))
         except Stop as stop:
             checked.fail("Reach:", stop.message)
-            checked.fixed += stop.detail.get("reason") == SSH_COMMAND
+            checked.fixed += stop.detail.get("reason") in (SSH_COMMAND, NETWORK, HOST_KEY)
     return checked
 
 
@@ -1328,8 +1390,8 @@ def check(
     instance: str | None,
 ) -> Result:
     """Check the named template's access, or every template's with a key here and the key the
-    instance reads each mapped or listed template with. A development repository's key is named
-    `<template>-dev`."""
+    instance reads each mapped or listed template with, but for a template whose every component
+    is listed `enabled: false`. A development repository's key is named `<template>-dev`."""
     key = _instance_key(instance, start)
     templates = _templates(start, key, template)
     if not templates:

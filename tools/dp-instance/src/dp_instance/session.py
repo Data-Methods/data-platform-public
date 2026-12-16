@@ -14,13 +14,13 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import clock, components, github, gitops, lock, template_access
+from . import applied, clock, components, github, gitops, listing, lock, places, template_access
 from .instance import Instance, state_folder
 from .manifest import Releases
 from .outcome import Stop, failed
 from .record import Record, now
 from .screen import Screen
-from .shared import CONTAINER, Shared, Stored
+from .shared import CONTAINER, Shared
 
 
 def terminal() -> bool:
@@ -56,10 +56,8 @@ class Session:
         self.lock: lock.RunLock | None = None
         self._operator: dict[str, str] | None = None
         self._held = ExitStack()
-        # The run's record, which keeps how the command stopped, and the stored manifests, read
-        # once.
+        # The run's record, which keeps how the command stopped.
         self._kept: Record | None = None
-        self._stored: list[Stored] | None = None
         # Another command's lock and the command's verb, while the command decides whether to ask.
         self._beside: tuple[Stop, str] | None = None
         # The holder of the run lock this command last said it waits for, once it has said one.
@@ -253,11 +251,40 @@ class Session:
         if self.lock is not None:
             self.lock.say(platform)
 
-    def stored(self) -> list[Stored]:
-        """The manifests the shared state stores, which no published release holds, read once."""
-        if self._stored is None:
-            self._stored = self.connect().manifests()
-        return self._stored
+    def mains(
+        self, kind: str = places.APPLY, run: str | None = None
+    ) -> tuple[dict[str, str], dict[str, Path]]:
+        """Each repository's `main` on GitHub and its copy (`places.mains`); the header names each
+        checkout behind it, whose files a person reads."""
+        commits, copies = places.mains(self.instance, kind, run)
+        for key in _kept(self.instance, commits, copies):
+            commits[key] = places.at_checkout(self.instance.components[key], copies[key])
+        self.screen.stale = [
+            f"Your checkout of {name} is behind main; run git pull."
+            for name in places.behind(self.instance, commits)
+        ]
+        return commits, copies
+
+
+def _kept(instance: Instance, commits: dict[str, str], copies: dict[str, Path]) -> list[str]:
+    """Each repository a destroy kept that its checkout is taking up again: its checkout's `main`
+    is ahead of GitHub's, as `component init` leaves it, and the Component Outputs register none
+    of its components. Its `main` is the checkout's, which `first-push` fast-forwards GitHub's
+    to. A deployed component's local commits reach GitHub only by its pull request, so while the
+    Component Outputs can't be read, every repository reads GitHub's `main`."""
+    found = places.ahead(instance, commits)
+    if not found:
+        return []
+    outputs = applied.attempt(instance, copies)
+    if outputs.found is None:
+        return []
+    deployed = applied.registered(outputs.found)
+    return [
+        key
+        for key in found
+        if not {item.key for item in listing.read(key, instance.components[key].path).components}
+        & deployed
+    ]
 
 
 def who(item: dict) -> str:

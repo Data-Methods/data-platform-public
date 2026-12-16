@@ -3,9 +3,7 @@ Repository: the instance's components, and the address of each repository it has
 
 The Infrastructure template's components live in the Infrastructure repository, at the
 `repository_url` its `component_setup.json` names. Any other component's entry names its
-`repository`, which `component init` writes. A Managed Repository's address is the
-`managed_repository.name` its component's `source_control.json` configures, in the
-Infrastructure repository's organization. Any other address an entry holds is never read.
+`repository`, which `component init` writes. Any other address an entry holds is never read.
 """
 
 from __future__ import annotations
@@ -20,24 +18,33 @@ from .instance import COMPONENTS, INFRASTRUCTURE
 from .outcome import failed
 
 SETUP = Path("config/infrastructure/component_setup.json")
-# The list's schema versions this dp-instance reads: 1 holds every address, 2 only those the
-# platform can't work out.
-SCHEMAS = (1, 2)
+# The list's schema versions this dp-instance reads.
+SCHEMAS = (2, 3)
 # A repository's canonical GitHub address: HTTPS, host, owner and name.
 ADDRESS = re.compile(r"^https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
-def _json(path: Path) -> dict:
-    found = json.loads(path.read_text(encoding="utf-8"))
+def _json(path: Path, revision: str | None = None) -> dict:
+    """A file of the checkout's, or at ``revision`` of its repository, as a JSON object."""
+    if revision is None:
+        text = path.read_text(encoding="utf-8")
+    else:
+        checkout = next(item for item in path.parents if (item / ".git").exists())
+        shown = gitops.show(checkout, revision, path.relative_to(checkout).as_posix())
+        if shown is None:
+            raise ValueError
+        text = shown
+    found = json.loads(text)
     if not isinstance(found, dict):
         raise ValueError
     return found
 
 
-def members(checkout: Path) -> dict[str, dict]:
-    """The components the list in ``checkout`` names, each by its key with its entry."""
+def members(checkout: Path, revision: str | None = None) -> dict[str, dict]:
+    """The components the list in ``checkout``, or at ``revision``, names, each by its key with
+    its entry."""
     try:
-        document = _json(checkout / COMPONENTS)
+        document = _json(checkout / COMPONENTS, revision)
         schema = document.get("schema_version")
         if isinstance(schema, int) and schema not in SCHEMAS:
             raise failed(
@@ -65,11 +72,12 @@ class Membership:
     infrastructure: str
 
     @classmethod
-    def read(cls, checkout: Path) -> Membership:
-        """The list in ``checkout``, with the Infrastructure repository's address."""
-        listed = members(checkout)
+    def read(cls, checkout: Path, revision: str | None = None) -> Membership:
+        """The list in ``checkout``, or at ``revision``, with the Infrastructure repository's
+        address."""
+        listed = members(checkout, revision)
         try:
-            address = _json(checkout / SETUP)["repository_url"]
+            address = _json(checkout / SETUP, revision)["repository_url"]
             if not isinstance(address, str) or not ADDRESS.fullmatch(address):
                 raise ValueError
         except (OSError, ValueError, KeyError):
@@ -97,45 +105,8 @@ class Membership:
         """The components' repositories, each once."""
         return sorted({self.repository(key) for key in self.members})
 
-    @property
-    def managed(self) -> dict[str, str]:
-        """Each Managed Repository's address, mapped to the component that maintains it."""
-        found = {}
-        for key, member in sorted(self.members.items()):
-            if member.get("managed_repositories"):
-                found[self.managed_repository(key)] = key
-        return found
-
-    def managed_repository(self, key: str) -> str:
-        """The address of the Managed Repository the component maintains, in the Infrastructure
-        repository's organization."""
-        path = Path("config", key, "source_control.json")
-        try:
-            name = _json(self.checkout / path)["managed_repository"]["name"]
-            if not isinstance(name, str) or not name:
-                raise ValueError
-        except (OSError, ValueError, KeyError, TypeError):
-            raise failed(
-                f"{path.as_posix()} names no managed_repository.name, the name of {key}'s Managed "
-                "Repository; nothing has changed."
-            ) from None
-        return f"{self.infrastructure.rsplit('/', 1)[0]}/{name}"
-
-    def separate(self) -> None:
-        """Stop when a component's repository is a Managed Repository, which must be a
-        repository of its own."""
-        managed = self.managed
-        for url in self.repositories:
-            found = next((item for item in managed if gitops.same_repository(url, item)), None)
-            if found is not None:
-                raise failed(
-                    f"{COMPONENTS} names {url} as a component's repository, and it is the Managed "
-                    f"Repository {managed[found]} maintains, a repository of its own; nothing has changed."
-                )
-
-    def joining(self, keys: tuple[str, ...], template: str, address: str) -> dict[str, dict]:
-        """The entries to add for a joining template's components, each naming its repository.
-        A component the list already holds for that template, at that address, is left out."""
+    def check_address(self, address: str) -> None:
+        """Refuse an address a joining component's repository can't have."""
         host = gitops.parse_repository_url(self.infrastructure)[0]
         if (
             not ADDRESS.fullmatch(address)
@@ -151,12 +122,11 @@ class Membership:
                 f"{address} is the Infrastructure repository, which holds only {INFRASTRUCTURE}'s "
                 "components; nothing was made."
             )
-        managed = next((url for url in self.managed if gitops.same_repository(address, url)), None)
-        if managed is not None:
-            raise failed(
-                f"{address} is the Managed Repository {self.managed[managed]} maintains, which is no "
-                "component's own; nothing was made."
-            )
+
+    def joining(self, keys: tuple[str, ...], template: str, address: str) -> dict[str, dict]:
+        """The entries to add for a joining template's components, each naming its repository.
+        A component the list already holds for that template, at that address, is left out."""
+        self.check_address(address)
         added = {}
         for key in keys:
             member = self.members.get(key)
@@ -174,6 +144,9 @@ class Membership:
         own commands write it, with Unix line endings."""
         path = self.checkout / COMPONENTS
         document = _json(path)
+        if document.get("schema_version") == 3:
+            # Every entry of the list at schema 3 says whether it is deployed.
+            entries = {key: {**item, "enabled": True} for key, item in entries.items()}
         document["components"].update(entries)
         text = json.dumps(document, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
         path.write_text(text, encoding="utf-8", newline="\n")

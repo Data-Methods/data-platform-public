@@ -15,10 +15,12 @@ Setup and access
 
 Rare
   secret list | set | reload | rotate  list, set, reload or rotate secrets
-  initial-deployment init | plan | apply
-                                       deploy a new instance's Terraform state account
+  foundation init | plan | apply | destroy
+                                       deploy a new instance's Foundation, or remove it last
   component init TEMPLATE --repository URL
                                        get a joining component's template and list it
+  destroy --step | --component | --instance
+                                       remove steps, components or the instance, newest first
   unlock RUN                           clear the run lock a hung command holds
 
 `dp-instance COMMAND --help` says the rest. Every command takes --json: one JSON object per line
@@ -49,8 +51,9 @@ from typing import NoReturn
 from . import (
     apply,
     components,
+    destroy,
+    foundation,
     gitops,
-    initial_deployment,
     installed,
     joining,
     lock,
@@ -104,7 +107,7 @@ def _parser() -> Parser:
         default=argparse.SUPPRESS,
         help="Write one JSON object per line to stdout, ending with the result; never ask.",
     )
-    # Without a terminal, the only way to approve apply and initial-deployment apply.
+    # Without a terminal, the only way to approve apply, foundation apply and the destroys.
     approving = Parser(add_help=False)
     approving.add_argument(
         "--auto-approve",
@@ -132,7 +135,7 @@ def _parser() -> Parser:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"dp-instance {installed.version() or '(a local copy, not a published version)'}",
+        version=installed.said(),
         help="Show this dp-instance's version.",
     )
     # The description lists the commands, grouped, so argparse lists none of its own.
@@ -165,7 +168,7 @@ def _parser() -> Parser:
             "templates, against copies of origin/main in .dp-instance/preflight/. It changes nothing, starts "
             "no run and holds no run lock, so it runs beside any command, signed out and before the state "
             "account exists; each preflight says what it needs. Neither prepare, plan nor apply runs one; "
-            "initial-deployment plan runs Infrastructure's."
+            "foundation plan runs Infrastructure's."
         ),
     )
     preparing = commands.add_parser(
@@ -179,9 +182,10 @@ def _parser() -> Parser:
             "it: each repository's upgrade where its template's commit differs, then that "
             "repository's components' migrate, committing what each wrote. It writes nothing else "
             "unless --open-prs pushes platform-<version>, or platform-source/<template> for "
-            "--source, and opens or updates one pull request per repository. Nobody else commits "
-            "to these branches: a commit there that dp-instance didn't write stops it before any "
-            "push. It ends no-changes, 0, when nothing differs or every pull request merged; "
+            "--source, and opens or updates one pull request per repository. A person commits "
+            "only values under config/ to a platform- branch, and prepare keeps those commits; "
+            "any other commit there that dp-instance didn't write stops it before any push. It "
+            "ends no-changes, 0, when nothing differs or every pull request merged; "
             "changes, 2, when something differs or a pull request is left to merge; or error, 1."
         ),
     )
@@ -310,13 +314,61 @@ def _parser() -> Parser:
     )
     # Its own usage error, for `--approve-destroys` without `--auto-approve`, which `main` refuses.
     applying.set_defaults(refused=applying.error)
-    initial = commands.add_parser(
-        "initial-deployment",
-        parents=[common],
-        description="Deploy a new instance's Terraform state account and what it needs once: init, plan, then apply.",
+    destroying = commands.add_parser(
+        "destroy",
+        parents=[common, approving],
+        description=(
+            "Destroy what the platform made, newest first: steps, components, or every component "
+            "but the Foundation. It plans each destroy, shows them with each step left standing "
+            "that reads what they remove, and asks once."
+        ),
     )
-    initial_commands = initial.add_subparsers(dest="initial", metavar="ACTION", required=True)
-    starting = initial_commands.add_parser(
+    destroying.add_argument(
+        "--step",
+        dest="destroy_steps",
+        metavar="NAME",
+        action="append",
+        default=[],
+        help=(
+            "Destroy one step, by its full name, repository/component/step, or its name alone when "
+            "only one step has it. Repeat it for more. A Foundation step is refused."
+        ),
+    )
+    destroying.add_argument(
+        "--component",
+        dest="destroy_components",
+        metavar="KEY",
+        action="append",
+        default=[],
+        help=(
+            "Destroy every step of one component but its Foundation steps, and delete its record "
+            "from the Component Outputs. Repeat it for more."
+        ),
+    )
+    destroying.add_argument(
+        "--instance",
+        action="store_true",
+        help="Destroy every component, and every Infrastructure step but the Foundation's.",
+    )
+    destroying.add_argument(
+        "--approve-destroys",
+        action="store_true",
+        help="With --auto-approve, approve each destroy without asking. The run record lists them.",
+    )
+    # Its own usage error, for a scope given wrong, which `main` refuses.
+    destroying.set_defaults(refused=destroying.error)
+    foundation_parser = commands.add_parser(
+        "foundation",
+        parents=[common],
+        description=(
+            "Deploy a new instance's Foundation, its Terraform state account and what it needs "
+            "once: init, plan, then apply. destroy removes it, once nothing else is deployed."
+        ),
+    )
+    foundation_commands = foundation_parser.add_subparsers(
+        dest="foundation", metavar="ACTION", required=True
+    )
+    starting = foundation_commands.add_parser(
         "init",
         parents=[common],
         help=(
@@ -353,7 +405,7 @@ def _parser() -> Parser:
         metavar="KEY",
         help="The Platform Instance Key; by default, the one instance whose key for the template is here.",
     )
-    initial_commands.add_parser(
+    foundation_commands.add_parser(
         "plan",
         parents=[common],
         help=(
@@ -361,7 +413,7 @@ def _parser() -> Parser:
             "needs; changes nothing."
         ),
     )
-    initial_commands.add_parser(
+    foundation_commands.add_parser(
         "apply",
         parents=[common, approving],
         help=(
@@ -371,6 +423,22 @@ def _parser() -> Parser:
             "carry on, from this workstation, once the state has moved with only the steps after it."
         ),
     )
+    tearing_down = foundation_commands.add_parser(
+        "destroy",
+        parents=[common, approving],
+        help=(
+            "Once destroy --instance has removed everything else, move the Terraform state back "
+            "into this checkout and destroy the Foundation's steps, newest first, then purge the "
+            "Key Vaults. The repository and its GitHub settings stay. Run it again to carry on "
+            "after a stop."
+        ),
+    )
+    tearing_down.add_argument(
+        "--approve-destroys",
+        action="store_true",
+        help="With --auto-approve, approve each destroy without asking. The run record lists them.",
+    )
+    tearing_down.set_defaults(refused=tearing_down.error)
     joining_parser = commands.add_parser(
         "component", parents=[common], description="Get a joining component's template."
     )
@@ -592,6 +660,7 @@ def _dispatch(arguments: argparse.Namespace, screen: Screen) -> Result:
         screen.blank()
         screen.note(ALONE)
         return Result("", NO_CHANGES, ALONE)
+    template_access.refresh_managed_config()
     if arguments.command == "setup":
         return setup.setup(start, screen, arguments.repository)
     if arguments.command == "template-access":
@@ -613,19 +682,21 @@ def _dispatch(arguments: argparse.Namespace, screen: Screen) -> Result:
         auto_approve=getattr(arguments, "auto_approve", False),
         approve_destroys=getattr(arguments, "approve_destroys", False),
     )
-    if arguments.command == "initial-deployment":
+    if arguments.command == "foundation":
         # These run before the instance is mapped or its state account exists, so with no session.
-        if arguments.initial == "init":
-            return initial_deployment.init(
+        if arguments.foundation == "init":
+            return foundation.init(
                 screen,
                 start,
                 arguments.to,
                 arguments.instance,
                 arguments.repository,
             )
-        if arguments.initial == "plan":
-            return initial_deployment.plan(screen, start, options)
-        return initial_deployment.apply(screen, start, options)
+        if arguments.foundation == "plan":
+            return foundation.plan(screen, start, options)
+        if arguments.foundation == "destroy":
+            return foundation.destroy(screen, start, options)
+        return foundation.apply(screen, start, options)
     session = Session(options, start, screen=screen)
     if arguments.command == "preflight":
         return preflight.preflight(session, arguments.to, arguments.sources)
@@ -690,6 +761,10 @@ def _on_instance(session: Session, command: str, arguments: argparse.Namespace) 
             )
         if command == "apply":
             return apply.apply(session, component, step)
+        if command == "destroy":
+            return destroy.destroy(
+                session, arguments.destroy_steps, arguments.destroy_components, arguments.instance
+            )
         if arguments.secret == "list":
             return secrets.list_secrets(session, arguments.name)
         if arguments.secret == "set":
@@ -775,6 +850,12 @@ def main(argv: list[str] | None = None) -> int:
                 arguments.refused(
                     "argument --update-prs: writes the whole plan; leave out --component and --step"
                 )
+        if arguments.command == "destroy":
+            named = arguments.destroy_steps or arguments.destroy_components
+            if arguments.instance and named:
+                arguments.refused("argument --instance: not allowed with --step or --component")
+            if not (arguments.instance or named):
+                arguments.refused("one of the arguments --step --component --instance is required")
         if getattr(arguments, "approve_destroys", False) and not arguments.auto_approve:
             arguments.refused(
                 "argument --approve-destroys: only allowed with argument --auto-approve"
@@ -793,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
         for part in (
             arguments.command,
             getattr(arguments, "access", None),
-            getattr(arguments, "initial", None),
+            getattr(arguments, "foundation", None),
             getattr(arguments, "joining", None),
             getattr(arguments, "secret", None),
             getattr(arguments, "itself", None),

@@ -32,7 +32,7 @@ it didn't pass, is held back or waits. A step in error says only `error`; its en
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
@@ -61,6 +61,7 @@ from .plan_pass import (
     HOLD,
     PASSED,
     Planned,
+    applied_said,
     ending,
     named,
     step_plan,
@@ -68,6 +69,7 @@ from .plan_pass import (
 from .planning import (
     BLOCKING_NOT_PASSED,
     DESTROYS,
+    READERS,
     REMAINING,
     STOPPED_AT,
     Ending,
@@ -109,6 +111,7 @@ STALE = (
 # The commands an ending that leaves something names to continue.
 # The answers before anything applies, and in a step's turn, after the steps before it applied.
 BEFORE = [("y", "apply"), ("n", "apply nothing")]
+DESTROY = [("y", "destroy"), ("n", "destroy nothing")]
 IN_TURN = [("y", "apply"), ("n", "stop here")]
 # The answers at a check that blocks and didn't pass, at a terminal.
 RETRY = [("r", "retry"), ("q", "stop")]
@@ -138,9 +141,12 @@ def named_destroys(decision: dict) -> bool:
     return destroys(decision) and bool(decision.get("destroyed"))
 
 
-def counts(block: Block, decisions: Sequence[dict], summary: str | None) -> None:
-    """Show what a step's plan changes below its line, in one line: its counts, or its summary."""
-    said = step_plan(decisions, summary)
+def counts(
+    block: Block, decisions: Sequence[dict], summary: str | None, told: str | None = None
+) -> None:
+    """Show what a step's plan changes below its line, in one line: its counts, or its summary,
+    then what its apply ``told`` beside them."""
+    said = "; ".join(part for part in (step_plan(decisions, summary), told) if part)
     if said:
         block.say(Text(said))
 
@@ -247,6 +253,8 @@ class Applying:
         marking: bool = True,
         on_applied: Callable[[Node, Applied], None] | None = None,
         before_applying: Callable[[], None] | None = None,
+        deregistering: Collection[str] | None = None,
+        destroying: bool = False,
     ):
         self.planning = planning
         self.session = planning.session
@@ -285,6 +293,11 @@ class Applying:
         self.on_applied = on_applied
         # What runs once, before the first step's apply starts; a stop there applies nothing.
         self.before_applying = before_applying
+        # The components whose record the walk deletes once their last destroy is done: by
+        # default, those listed `enabled: false`.
+        self.deregistering = frozenset(planning.off if deregistering is None else deregistering)
+        # Whether the run is `destroy`, whose one question asks to destroy what it lists.
+        self.destroying = destroying
         # The steps held back behind a blocking check that didn't pass, which are counted, not
         # shown.
         self.blocked: set[str] = set()
@@ -293,8 +306,9 @@ class Applying:
         # Each check's block as it was last shown, and the last step shown.
         self._checks: dict[str, Block] = {}
         self._shown: str | None = None
-        # Each pull request a step's apply reported, in the last state it reported it in.
-        self.pull_requests: dict[str, str | None] = {}
+        # Each pull request an adoption step's apply reported: the component whose step reported
+        # it, and the last state reported.
+        self.adoptions: dict[str, tuple[str, str | None]] = {}
         self._index = 0
         # Whether the walk shows its part: an apply whose plan found nothing ends after the plan.
         self._walked = False
@@ -344,7 +358,9 @@ class Applying:
         about one step, which it shows first when ``show``, as the report didn't. Ctrl-C at the
         question is a "no" that marks the apply interrupted.
         """
-        if opening:
+        if opening and self.destroying:
+            said = "Destroy all of these?"
+        elif opening:
             # It counts what the report lists above it, each step once, so the two tie out.
             said = opening_question(steps)
         else:
@@ -353,6 +369,8 @@ class Applying:
                 self.show_change(planned)
             said = f"Apply {named(planned.node)}'s change?"
         self.show_destroys(steps)
+        if opening and self.destroying:
+            self.screen.section(READERS, self.reader_lines())
         try:
             return self.screen.choose(choices, said) == "y"
         except KeyboardInterrupt:
@@ -366,6 +384,13 @@ class Applying:
     def show_destroys(self, steps: Sequence[Planned]) -> None:
         """List what the steps destroy, replace or revoke, by step."""
         self.screen.section(DESTROYS, grouped(destroyed(steps)), "bold yellow")
+
+    def reader_lines(self) -> list[Text]:
+        """Each step left standing that reads what the destroy removes, with the outputs it reads."""
+        return [
+            Text(f"- {reader}: {', '.join(outputs)}")
+            for reader, outputs in self.planning.readers.items()
+        ]
 
     def left_of(self, planned: Planned) -> Left:
         """A change or a deferred step left unapproved."""
@@ -410,7 +435,11 @@ class Applying:
                         continue
                     if not self.ask([planned], BEFORE):
                         return self.declined(shown)
-            elif self.ask(asked(self.opening.values()), BEFORE, opening=True):
+            elif self.ask(
+                asked(self.opening.values()),
+                DESTROY if self.destroying else BEFORE,
+                opening=True,
+            ):
                 self.said_yes = True
             else:
                 return self.declined(shown)
@@ -574,7 +603,7 @@ class Applying:
             why(block, held, style="yellow")
             self.show(node, block)
             return None
-        if node.step.check:
+        if not node.deploys:
             return self.check(node)
         return self.deploy(node)
 
@@ -847,7 +876,10 @@ class Applying:
             block, node, "apply", *self.step_arguments(node), "--saved-plan", str(saved)
         )
         ended = applied(node, call)
-        self.pull_requests.update(ended.pull_requests)
+        if node.adoption:
+            self.adoptions.update(
+                (url, (node.component, state)) for url, state in ended.pull_requests.items()
+            )
         return ended
 
     def applied_ending(
@@ -856,10 +888,13 @@ class Applying:
         """Show how a step's apply of ``planned`` ended; None when the walk goes on."""
         block.finish({DECIDING: CHANGES}.get(ended.status, ended.status))
         said = step_plan(planned.decisions, ended.summary)
+        told = applied_said(planned.summary, ended.summary, said)
         if said:
             block.add("Step Plan:", said)
-        if said and ended.status != ERROR:
-            counts(block, planned.decisions, ended.summary)
+        if told:
+            block.add("Applied:", told)
+        if (said or told) and ended.status != ERROR:
+            counts(block, planned.decisions, ended.summary, told)
         if ended.status == ERROR:
             block.add("Failure:", ended.message or "it ended in error without saying why")
         if ended.status == WAITING:
@@ -890,9 +925,11 @@ class Applying:
         return Ending(ERROR, said, (), {"errors": [{"entry": node.id, "message": message}]})
 
     def mark(self, node: Node) -> Ending | None:
-        """Record the component's applied commit, unless one of its steps is held back or holds
-        others back, or this walk records none."""
-        if not self.marking:
+        """Record the component's applied commit, or delete its record after its destroy, unless
+        one of its steps is held back or holds others back, or this walk records neither."""
+        if node.destroy and node.component not in self.deregistering:
+            return None
+        if not node.destroy and not self.marking:
             return None
         steps = [
             item.id
@@ -901,7 +938,7 @@ class Applying:
         ]
         if any(step in self.held or step in self.blocking for step in steps):
             return None
-        return self.mark_component(node)
+        return self.deregister(node) if node.destroy else self.mark_component(node)
 
     def mark_component(self, node: Node) -> Ending | None:
         """Record the component's applied commit, which the run record keeps; it is bookkeeping,
@@ -914,6 +951,19 @@ class Applying:
             return Ending(ERROR, naming(said, call.waiting.get("command")))
         commit = str(events[-1].get("commit") or "")
         self.record.data.setdefault("applied_commits", {})[node.component] = commit
+        self.record.save()
+        return None
+
+    def deregister(self, node: Node) -> Ending | None:
+        """Delete the component's record from the Component Outputs, so the instance holds none of
+        it; the run record keeps that it did."""
+        call = self.planning.cli(node.repository, node.command).run(
+            "outputs", "deregister", "--json"
+        )
+        if call.status == ERROR:
+            said = f"{node.component}'s record wasn't deleted: {call.message}"
+            return Ending(ERROR, naming(said, call.waiting.get("command")))
+        self.record.data.setdefault("deregistered", []).append(node.component)
         self.record.save()
         return None
 
@@ -982,7 +1032,7 @@ class Applying:
         """The Adoption PRs still outstanding of the components that maintain those the apply's
         steps reported, read now, since one can be released while the apply runs. An apply that
         was ``interrupted`` starts no process to read them."""
-        reported = adoption.reported(self.session.instance, self.pull_requests)
+        reported = adoption.reported(self.adoptions)
         if not reported:
             return []
         if interrupted:
@@ -991,7 +1041,6 @@ class Applying:
             return adoption.outstanding(
                 adoption.read(
                     self.session.instance,
-                    self.planning.release,
                     self.planning.copies,
                     {item["managed_by"] for item in reported},
                 )
@@ -1042,6 +1091,8 @@ class Applying:
         return [
             "--step",
             node.step.name,
+            *(["--destroy"] if node.destroy else []),
+            *(["--foundation"] if node.foundation else []),
             "--platform-version",
             self.planning.manifest.platform_version,
             "--json",

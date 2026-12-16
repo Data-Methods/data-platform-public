@@ -74,14 +74,20 @@ def read_text(path: Path) -> str:
     return outlast_a_hold(lambda: path.read_text(encoding="utf-8"))
 
 
-def identifier(runs: Path, kind: str, target: str | None) -> str:
+def created(runs: Path, kind: str, target: str | None) -> Path:
+    """A new run's folder, `<stamp>-<kind>[-<target>]`, or with `-2`, `-3` and on after it when
+    another run took that name: created here, so two runs started in one second, such as two
+    plans, which take no run lock, never share one."""
     stamp = datetime.fromtimestamp(clock.now()).strftime("%Y%m%d-%H%M%S")
     base = f"{stamp}-{kind}" + (f"-{target}" if target else "")
-    name, suffix = base, 1
-    while (runs / name).exists():
-        suffix += 1
-        name = f"{base}-{suffix}"
-    return name
+    suffix = 1
+    while True:
+        folder = runs / (base if suffix == 1 else f"{base}-{suffix}")
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError:
+            suffix += 1
 
 
 @dataclass
@@ -114,9 +120,8 @@ class Record:
     @classmethod
     def new(cls, runs: Path, kind: str, target: str | None, goal: str, **extra: Any) -> Record:
         runs.mkdir(parents=True, exist_ok=True)
-        name = identifier(runs, kind, target)
-        folder = runs / name
-        folder.mkdir()
+        folder = created(runs, kind, target)
+        name = folder.name
         record = cls(
             folder,
             {
@@ -143,6 +148,7 @@ class Record:
         data = json.loads(read_text(folder / "run.json"))
         if not isinstance(data, dict) or not isinstance(data.get("schema_version"), int):
             raise ValueError(f"{folder / 'run.json'} isn't a run record")
+        installed.refuse_newer(data, (folder / "run.json").as_posix())
         if data["schema_version"] > SCHEMA_VERSION:
             raise Stop(
                 "failed",

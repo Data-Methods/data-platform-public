@@ -25,12 +25,60 @@ COMMIT = re.compile(r"^[0-9a-f]{40}$")
 # never one with `..`, `//`, `/.` or a `.lock` part, or that ends in `/` or `.`.
 BRANCH = re.compile(r"(?!.*(?:\.\.|//|/\.|\.lock(?:/|$)|[/.]$))[A-Za-z0-9][A-Za-z0-9._/-]*")
 DEVELOPMENT_SUFFIX = "-dev"
+# Template access reaches GitHub's SSH on the HTTPS port, which networks that close port 22
+# still allow. Its host keys are github.com's, so ssh checks the github.com entry in known_hosts.
+TEMPLATE_HOST = "ssh.github.com"
+TEMPLATE_PORT = 443
+TEMPLATE_HOST_KEY = "github.com"
+# Seconds ssh waits to connect, so a network that drops the connection fails quickly.
+TEMPLATE_CONNECT_TIMEOUT = 15
+# OpenSSH failing to reach that host, or something on the way, such as a proxy inspecting HTTPS,
+# ending the connection before GitHub's SSH answers.
+TEMPLATE_BLOCKED = re.compile(
+    rf"(?:connect to host|resolve hostname) {re.escape(TEMPLATE_HOST)}"
+    rf"|kex_exchange_identification|banner exchange|by \S+ port {TEMPLATE_PORT}\b",
+    re.IGNORECASE,
+)
+# A connection to that host that was never made, which waiting doesn't fix, so it isn't retried.
+UNREACHABLE = re.compile(
+    rf"connect to host {re.escape(TEMPLATE_HOST)} port {TEMPLATE_PORT}: ", re.IGNORECASE
+)
+ALLOW = (
+    f"Ask the network's administrators to allow outbound TCP port {TEMPLATE_PORT} to "
+    f"{TEMPLATE_HOST}, passed as SSH without HTTPS inspection or proxying."
+)
+# GitHub's ED25519 host key fingerprint, as GitHub publishes it.
+TEMPLATE_HOST_KEY_FINGERPRINT = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+# What confirms GitHub's host key, once, where ssh can ask.
+CONFIRM_HOST_KEY = (
+    f"This workstation hasn't confirmed GitHub's host key. Run `ssh -T -p {TEMPLATE_PORT} -o "
+    f"HostKeyAlias={TEMPLATE_HOST_KEY} git@{TEMPLATE_HOST}` once at a terminal, answer `yes` if "
+    f"its ED25519 fingerprint is `{TEMPLATE_HOST_KEY_FINGERPRINT}`, then run this command again. "
+    "A `Permission denied (publickey)` after you answer is expected."
+)
 # The first Git version that reads configuration from `GIT_CONFIG_COUNT` in its environment.
 CONFIGURATION_ENVIRONMENT = (2, 31)
 
 
 def git(*arguments: str, cwd: Path | None = None, check: bool = True) -> processes.Completed:
     return processes.run("git", *arguments, cwd=cwd, check=check)
+
+
+def host_key_unconfirmed(stderr: str) -> bool:
+    """Whether ssh refused GitHub because known_hosts doesn't hold its key yet."""
+    return "host key verification failed" in stderr.casefold()
+
+
+def explained(message: str, stderr: str) -> str:
+    """``message``, followed by what fixes a failure of template access that ``stderr``
+    describes: a host key to confirm, or what the network must allow."""
+    if host_key_unconfirmed(stderr):
+        fix = CONFIRM_HOST_KEY
+    elif TEMPLATE_BLOCKED.search(stderr):
+        fix = ALLOW
+    else:
+        return message
+    return f"{message}{'' if message.endswith('.') else '.'} {fix}"
 
 
 def remote_git(
@@ -48,12 +96,15 @@ def remote_git(
         found = git(*arguments, cwd=cwd, check=False)
         if found.ok or (answer is not None and answer(found)):
             return found
-        temporary = transient.classify(found.stderr)
+        temporary = None if UNREACHABLE.search(found.stderr) else transient.classify(found.stderr)
         if not transient.retries(temporary, retried, label=f"git {command[0]}"):
             break
         retried += 1
     words = " ".join(("git", *command[:2]))
-    message = transient.exhausted(f"{words} failed: {found.first_error_line()}", temporary, retried)
+    message = explained(
+        transient.exhausted(f"{words} failed: {found.first_error_line()}", temporary, retried),
+        found.stderr,
+    )
     if temporary is not None:
         raise Stop("failed", message, reason="transient")
     raise failed(message)
@@ -117,6 +168,24 @@ def is_checkout_root(path: Path) -> bool:
 
 def head(path: Path) -> str:
     return git("rev-parse", "HEAD", cwd=path).stdout.strip()
+
+
+def cherry_pick(path: Path, picked: Sequence[str]) -> str | None:
+    """Apply ``picked`` in order on the checked-out branch, each keeping its author and message;
+    the commit that doesn't apply, with the branch as it was before it, or None."""
+    for commit in picked:
+        found = git(
+            "cherry-pick",
+            "--allow-empty",
+            "--keep-redundant-commits",
+            commit,
+            cwd=path,
+            check=False,
+        )
+        if not found.ok:
+            git("cherry-pick", "--abort", cwd=path, check=False)
+            return commit
+    return None
 
 
 def tree(path: Path, commit: str) -> str:

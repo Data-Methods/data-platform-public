@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import gitops
-from .manifest import VERSION, Manifest
+from . import gitops, installed
+from .listing import Repository, narrowed, of
+from .manifest import TEMPLATE_VERSION, VERSION
 from .outcome import Stop, failed
 
 STATE_FOLDER = ".dp-instance"
@@ -25,7 +25,6 @@ SOURCE_RECORD = Path(".dp-template/template-source.json")
 # Where a template's release commit holds its Template Version, on one line; an upgrade copies
 # it into the repository.
 TEMPLATE_VERSION_FILE = Path(".dp-template/version")
-TEMPLATE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 # The `template-source.json` and `outputs aggregate` schemas this dp-instance reads.
 SOURCE_SCHEMAS = (1,)
 AGGREGATE_SCHEMAS = (4,)
@@ -105,38 +104,49 @@ class SourceRecord:
         return f"{self.repository} commit {self.commit[:12]}{platform}"
 
 
-def listed_components(copies: Mapping[str, Path]) -> frozenset[str]:
-    """The keys of the instance's components, as `components.json` in ``copies`` lists them.
-
-    A component it doesn't list isn't walked, whatever its release names.
-    """
+def _members(copies: Mapping[str, Path]) -> dict[str, dict]:
+    """The components `components.json` in ``copies`` lists, each by key with its entry."""
     copy = copies.get(INFRASTRUCTURE)
     path = copy / COMPONENTS if copy is not None else None
     try:
         members = json.loads(path.read_text(encoding="utf-8"))["components"] if path else None
     except (OSError, ValueError, KeyError, TypeError):
         members = None
-    if not isinstance(members, dict):
+    if not isinstance(members, dict) or not all(
+        isinstance(item, dict) for item in members.values()
+    ):
         raise failed(
             f"{INFRASTRUCTURE}'s {COMPONENTS}, which lists the instance's components, can't be read; "
             "nothing has changed."
         )
-    return frozenset(members)
+    return members
 
 
-def listed_release(manifest: Manifest, copies: Mapping[str, Path]) -> Manifest:
-    """The release ``manifest`` narrowed to the components `components.json` lists.
+def listed_components(copies: Mapping[str, Path]) -> frozenset[str]:
+    """The keys of the instance's components, as `components.json` in ``copies`` lists them.
+
+    A component it doesn't list isn't walked, whatever its repository holds.
+    """
+    return frozenset(_members(copies))
+
+
+def enabled_components(copies: Mapping[str, Path]) -> frozenset[str]:
+    """The keys of the components `components.json` in ``copies`` lists enabled, which every
+    component command is told are present; an entry that predates `enabled` is."""
+    return frozenset(
+        key for key, item in _members(copies).items() if item.get("enabled") is not False
+    )
+
+
+def walked(copies: Mapping[str, Path]) -> tuple[Repository, ...]:
+    """The repositories a walk takes, each with the components `components.json` lists, by
+    template key.
 
     A listed component whose repository the map doesn't hold stops, since no walk would plan,
     apply or migrate it.
     """
-    kept = manifest.listed(listed_components(copies))
-    unmapped = [
-        component.key
-        for repository in kept.order
-        if repository.key not in copies
-        for component in repository.components
-    ]
+    members = _members(copies)
+    unmapped = [key for key, item in sorted(members.items()) if item.get("template") not in copies]
     if unmapped:
         # Whether it's on GitHub isn't looked up: what this says is true either way.
         one = len(unmapped) == 1
@@ -150,7 +160,7 @@ def listed_release(manifest: Manifest, copies: Mapping[str, Path]) -> Manifest:
             f"the Infrastructure checkout, then dp-instance setup. If {was} added from another "
             "workspace: apply from there, or revert the entry."
         )
-    return kept
+    return narrowed(of(copies), members)
 
 
 def template_version(checkout: Path) -> str | None:
@@ -284,6 +294,7 @@ class Instance:
         path = map_path(root) or root / MAP_FILE
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            installed.refuse_newer(data, MAP_FILE.as_posix())
             key = data["platform_instance_key"]
             entries = data["repositories"]
             if data.get("schema_version") != MAP_SCHEMA or not isinstance(entries, list):
@@ -308,11 +319,13 @@ class Instance:
 
     def save(self) -> Path:
         path = self.state / MAP_FILE.name
-        document = {
-            "schema_version": MAP_SCHEMA,
-            "platform_instance_key": self.key,
-            "repositories": [item.describe() for item in self.repositories],
-        }
+        document = installed.stamped(
+            {
+                "schema_version": MAP_SCHEMA,
+                "platform_instance_key": self.key,
+                "repositories": [item.describe() for item in self.repositories],
+            }
+        )
         path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         return path
 

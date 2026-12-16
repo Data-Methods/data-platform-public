@@ -10,16 +10,19 @@ copy's own code. Each runs in a process of its own, in the manifest's order, and
 commits anything: dp-instance commits what each wrote, one commit for the upgrade and one per
 component for its migrate units (`generated`).
 
-Nobody else commits to dp-instance's branches. Before any push, a commit there that dp-instance
-didn't write stops it, and so does a branch on GitHub that moved since it was fetched. A push
+A person commits to dp-instance's branches only values under `config/`, such as a setting a
+migrate unit left `null` for the instance's value; each such commit is put back onto the new
+build. Before any push, any other commit there that dp-instance didn't write stops it, and so does
+a branch on GitHub that moved since it was fetched. A push
 leases GitHub's branch as last fetched, so it never overwrites what someone else pushed
 meanwhile, and a repository whose branch on GitHub already holds the files built isn't pushed.
 """
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
 from rich.text import Text
@@ -30,15 +33,17 @@ from . import (
     generated,
     github,
     gitops,
+    listing,
     places,
     processes,
     targets,
     template_sources,
 )
+from .active import Held, Standing
 from .components import Call, Cli, Log
 from .description import TOGETHER, composed, span
-from .instance import SourceRecord, listed_release
-from .manifest import Manifest, sourced
+from .instance import enabled_components, walked
+from .manifest import Manifest
 from .outcome import CHANGE, CHANGES, ERROR, NO_CHANGES, Left, Result, Stop
 from .record import Record
 from .screen import grouped, link
@@ -50,24 +55,82 @@ UPGRADE = "upgrade"
 MIGRATE = "migrate"
 RESTORED = "Restored over your edits:"
 REMOVED = "Removed, your edits discarded:"
+NEEDS_VALUES = "Needs your values:"
 # How long `--auto-merge` waits for its pull requests to merge, reading each state this often.
 MERGE_WAIT_SECONDS = 20 * 60
 MERGE_POLL_SECONDS = 10
 
 
+def dotted(path: Sequence[str | int]) -> str:
+    """A path inside a configuration document as the engine says it: `studio.links[0].url`."""
+    text = ""
+    for part in path:
+        text += f"[{part}]" if isinstance(part, int) else f".{part}" if text else str(part)
+    return text
+
+
+def _null_at(document: object, path: Sequence[str | int]) -> bool:
+    found = document
+    for part in path:
+        if isinstance(found, dict) and isinstance(part, str) and part in found:
+            found = found[part]
+        elif isinstance(found, list) and isinstance(part, int) and 0 <= part < len(found):
+            found = found[part]
+        else:
+            return False
+    return found is None
+
+
+def say_needs(
+    building: Preparing,
+    needs: Sequence[dict],
+    option: str,
+    *,
+    opened: bool,
+    auto_merge: bool = False,
+) -> None:
+    """Name each setting needing the instance's value, and say to commit the values on the
+    target's branch, then plan; nothing without one."""
+    if not needs:
+        return
+    width = max(len(item["repository"]) for item in needs)
+    files = max(len(item["file"]) for item in needs)
+    building.screen.section(
+        NEEDS_VALUES,
+        [
+            Text(
+                f"  {item['repository']:<{width}}  {item['file']:<{files}}  {dotted(item['path'])}"
+            )
+            for item in needs
+        ],
+    )
+    on = ", ".join(dict.fromkeys(building.branch_of(item["repository"]) for item in needs))
+    plan = f"`dp-instance plan {option} --update-prs`"
+    said = (
+        f"Commit each value on {on} in its repository, then run {plan}."
+        if opened
+        else f"Run `dp-instance prepare {option} --open-prs` first, then commit each value on {on} "
+        f"in its repository and run {plan}."
+    )
+    if auto_merge:
+        said += " Auto-merge isn't on while a setting needs a value: the merge could only stop every plan."
+    building.screen.note(said)
+
+
 def branch_of(manifest: Manifest, repository: str) -> str:
     """The branch a target builds in a repository: its template's source branch for a source,
     else the upgrade's."""
-    if repository in sourced(manifest.origin):
+    if repository in manifest.sources:
         return branches.source_branch(repository)
     return branches.upgrade_branch(manifest.platform_version)
 
 
-def pull_title(manifest: Manifest, repository: str) -> str:
-    """A pull request's title, as its squash merge names it: `Platform upgrade to 2026.10.0`,
-    with a candidate `..., candidate 19`, or `Template source: <template> at <short commit>`."""
-    if repository in sourced(manifest.origin):
-        return f"Template source: {repository} at {manifest.sources[repository][:7]}"
+def pull_title(manifest: Manifest, repository: str, ref: str | None = None) -> str:
+    """A pull request's title, as its squash merge names it: `Platform upgrade to 2026.11.0`, or
+    `Template source: <template> at <short commit>`, with `, from <ref>` when a branch named it."""
+    if repository in manifest.sources:
+        said = f"Template source: {repository} at {manifest.sources[repository][:7]}"
+        return said + (f", from {ref}" if ref else "")
     return f"Platform upgrade to {targets.title(manifest).removeprefix('Platform ')}"
 
 
@@ -75,33 +138,30 @@ def _count(number: int, one: str, many: str) -> str:
     return f"{number} {one if number == 1 else many}"
 
 
-def carried(
-    target: Manifest, on: Manifest, recorded: Mapping[str, SourceRecord], session: Session
-) -> Manifest:
-    """``target`` with each template the instance runs that it doesn't name at its recorded
-    commit, its order entry carried from ``on``, the manifest `main` is on."""
-    missing = [key for key in recorded if key not in target.sources]
-    if not missing:
-        return target
-    for key in missing:
-        session.screen.note(
-            f"{key} isn't in {targets.title(target)}: it stays at {recorded[key].commit[:12]}."
-        )
-    joined = [found for key in missing if (found := on.repository(key)) is not None]
-    commits = {key: recorded[key].commit for key in missing}
-    return targets.with_sources(target, commits, (), joined)
-
-
 def differing(
-    target: Manifest, recorded: Mapping[str, SourceRecord], copies: Mapping[str, Path]
+    target: Manifest,
+    held: Mapping[str, Held],
+    copies: Mapping[str, Path],
+    *,
+    upgrading: bool,
+    published_as: str | None = None,
 ) -> list[str]:
-    """The repositories whose recorded template commit differs from the target's, in its
-    order."""
+    """The repositories to build, by template key: each whose recorded template commit differs
+    from the target's, and on an upgrade each whose record names another Platform Version than
+    the target's, so every record names the one Platform Version once the upgrade merges. Records
+    of a candidate the target was published as hold its commits already."""
     return [
-        repository.key
-        for repository in target.order
-        if repository.key in copies
-        and recorded[repository.key].commit != target.sources[repository.key]
+        key
+        for key in sorted(copies)
+        if key in target.templates
+        and (
+            held[key].commit != target.templates[key].commit
+            or (
+                upgrading
+                and held[key].platform_version != target.platform_version
+                and published_as != target.platform_version
+            )
+        )
     ]
 
 
@@ -157,8 +217,9 @@ class Preparing:
         copies: dict[str, Path],
         *,
         base: Mapping[str, str],
-        recorded: Mapping[str, SourceRecord],
-        channel: str,
+        held: Mapping[str, Held],
+        standing: Standing,
+        refs: Mapping[str, str] | None = None,
         start: str | None = None,
     ):
         self.session = session
@@ -168,13 +229,20 @@ class Preparing:
         self.manifest = manifest
         self.copies = copies
         self.base = dict(base)
-        self.recorded = recorded
-        self.channel = channel
+        self.held = held
         self.start = start
+        # The branch each source `--source` named was taken from.
+        self.refs = dict(refs or {})
         self.log = Log(record.log_path)
         self.screen.save_to(self.log.write)
-        building = set(differing(manifest, recorded, copies))
-        self.repositories = tuple(item for item in manifest.order if item.key in building)
+        building = differing(
+            manifest,
+            held,
+            copies,
+            upgrading=standing.at != manifest.platform_version,
+            published_as=standing.published_as,
+        )
+        self.repositories = tuple(listing.read(key, copies[key]) for key in building)
         # Each repository's commits this build wrote, and the files of yours it restored or
         # removed, which the ending names.
         self.committed: dict[str, list[dict[str, str]]] = {}
@@ -183,6 +251,9 @@ class Preparing:
         # The release notes this build copied, and their Platform Versions.
         self.notes: list[str] = []
         self.versions: list[str] = []
+        # Each setting a migrate unit left `null` for the instance's value, by repository:
+        # `{"file", "path"}` as the engine's `migrate` names it.
+        self.needs_values: dict[str, list[dict]] = {}
 
     def branch_of(self, repository: str) -> str:
         return branch_of(self.manifest, repository)
@@ -206,7 +277,7 @@ class Preparing:
         try:
             self.upgrade()
         finally:
-            places.remove_sources(self.source(item.key) for item in self.repositories)
+            places.remove_own(self.source(item.key) for item in self.repositories)
         self.migrate()
 
     def built(self) -> dict[str, str]:
@@ -236,7 +307,7 @@ class Preparing:
             arguments = (
                 UPGRADE,
                 "--to",
-                self.manifest.sources[repository.key],
+                self.manifest.templates[repository.key].commit,
                 "--platform-version",
                 self.manifest.platform_version,
                 "--json",
@@ -248,17 +319,21 @@ class Preparing:
                 repository.owner.key,
                 UPGRADE,
                 call,
-                pull_title(self.manifest, repository.key),
+                pull_title(self.manifest, repository.key, self.refs.get(repository.key)),
             )
 
     def migrate(self) -> None:
         """Run the `migrate` of each component the instance lists in a differing repository,
-        from the copy's upgraded code, in the manifest's order, and commit what each wrote."""
+        from the copy's upgraded code, and commit what each wrote."""
         building = {repository.key for repository in self.repositories}
-        listed = listed_release(self.manifest, self.copies)
-        for repository in (item for item in listed.order if item.key in building):
+        for repository in (item for item in walked(self.copies) if item.key in building):
             for component in repository.components:
-                cli = Cli(component.command, self.copies[repository.key], self.log)
+                cli = Cli(
+                    component.command,
+                    self.copies[repository.key],
+                    self.log,
+                    components=enabled_components(self.copies),
+                )
                 with self.screen.busy(f"Running {component.key}'s migrate units"):
                     call = cli.run(MIGRATE, "--json")
                 self.operation(
@@ -309,6 +384,11 @@ class Preparing:
                 reason="ignored",
                 ignored={"repository": repository, "component": component, "files": left_out},
             )
+        if name == MIGRATE:
+            for item in event.get("needs_values") or []:
+                self.needs_values.setdefault(repository, []).append(
+                    {"file": str(item["file"]), "path": list(item["path"])}
+                )
         for kept, found in ((self.restored, restored), (self.removed, removed)):
             if found:
                 kept.setdefault(repository, []).extend(found)
@@ -328,10 +408,29 @@ class Preparing:
             self.copies[repository],
             [*written, *removed],
             message,
-            self.manifest.sources[repository],
+            self.manifest.templates[repository].commit,
         )
         if commit is not None:
             self.committed.setdefault(repository, []).append({"commit": commit, "subject": message})
+
+    def needing(self, commits: Mapping[str, str]) -> list[dict]:
+        """Each setting a migrate unit left needing a value that the file still holds as `null`
+        at the repository's commit in ``commits``, as a person's commit gives it a value:
+        `{"repository", "file", "path"}`."""
+        found = []
+        for repository, items in self.needs_values.items():
+            copy, commit = self.copies[repository], commits[repository]
+            documents: dict[str, object] = {}
+            for item in items:
+                if item["file"] not in documents:
+                    shown = gitops.git("show", f"{commit}:{item['file']}", cwd=copy, check=False)
+                    try:
+                        documents[item["file"]] = json.loads(shown.stdout) if shown.ok else None
+                    except ValueError:
+                        documents[item["file"]] = None
+                if _null_at(documents[item["file"]], item["path"]):
+                    found.append({"repository": repository, **item})
+        return found
 
     def source(self, repository: str) -> Path:
         """The folder of this run's own the repository's template source is fetched into."""
@@ -340,19 +439,13 @@ class Preparing:
     def fetch_sources(self, keys: list[str]) -> dict[str, Path]:
         """Each repository's template source at the target, fetched together into folders of
         this run's own in `.dp-instance/src/`."""
-        releases = self.session.releases
-        template_sources.check_development_keys(
-            self.instance, releases, self.manifest, self.channel, keys
-        )
+        template_sources.check_development_keys(self.instance, self.manifest, keys)
         folders = {key: self.source(key) for key in keys}
 
         def fetch_one(key: str) -> bool:
-            development = template_sources.from_development(
-                releases, self.manifest, self.channel, key
-            )
-            return template_sources.fetch(
-                folders[key], self.copies[key], self.manifest.sources[key], development, key
-            )
+            development = template_sources.from_development(self.manifest, key)
+            commit = self.manifest.templates[key].commit
+            return template_sources.fetch(folders[key], self.copies[key], commit, development, key)
 
         with self.screen.busy(
             f"Fetching the target source of {_count(len(keys), 'repository', 'repositories')}"
@@ -367,7 +460,7 @@ class Preparing:
             key: template_sources.engine_version(sources.get(key, copy))
             for key, copy in self.copies.items()
         }
-        for key in sourced(self.manifest.origin):
+        for key in self.manifest.sources:
             if key not in sources or bundled.get(key) is None:
                 continue
             others = [
@@ -422,7 +515,7 @@ class Preparing:
         screen.section(RESTORED, grouped(restored))
         screen.section(REMOVED, grouped(removed))
         for key, commit in built.items():
-            old, new = self.recorded[key].commit, self.manifest.sources[key]
+            old, new = self.held[key].commit, self.manifest.templates[key].commit
             stat = gitops.git("diff", "--stat", self.base[key], commit, cwd=self.copies[key])
             rows = [
                 *(
@@ -438,23 +531,25 @@ def build(
     session: Session,
     run: Record,
     target: Manifest,
-    channel: str,
     copies: dict[str, Path],
     mains: Mapping[str, str],
-    recorded: Mapping[str, SourceRecord],
+    held: Mapping[str, Held],
+    standing: Standing,
     *,
+    refs: Mapping[str, str] | None = None,
     start: str | None = None,
 ) -> Preparing:
     """Build ``target`` in ``copies``, each fetched at its `main`, ``mains``: each repository
-    whose recorded template commit differs from the target's, on its branch."""
+    `differing` names, on its branch."""
     building = Preparing(
         session,
         run,
         target,
         copies,
         base=mains,
-        recorded=recorded,
-        channel=channel,
+        held=held,
+        standing=standing,
+        refs=refs,
         start=start,
     )
     building.build()
@@ -539,7 +634,7 @@ class Opening:
 
     def refuse_foreign(self) -> None:
         """Stop before any push while GitHub's branch holds a commit dp-instance didn't write,
-        which the push would discard."""
+        which the push would discard; a person's configuration commit is kept (`replay`)."""
         lines = [
             line
             for key, lease in self.leases.items()
@@ -547,7 +642,7 @@ class Opening:
             for line in branches.foreign_said(
                 self.copies[key],
                 key,
-                branches.foreign(self.copies[key], self.building.base[key], lease),
+                branches.split_foreign(self.copies[key], self.building.base[key], lease)[1],
             )
         ]
         if not lines:
@@ -556,9 +651,9 @@ class Opening:
         raise Stop(
             "failed",
             f"GitHub's {', '.join(self.building.branches)} holds commits dp-instance didn't "
-            f"write:\n{listed}\n\nNobody else commits to a platform- branch, and this prepare "
-            "would discard them. Move them to a branch of your own, delete the branch in GitHub, "
-            f"then run `{self.command}` again. Nothing was pushed.",
+            f"write:\n{listed}\n\nA person commits only values under config/ to a platform- branch. "
+            "Move the listed commits to a branch of your own and remove them from the platform- "
+            f"branch, then run `{self.command}` again. Nothing was pushed.",
             reason="foreign-commit",
         )
 
@@ -582,6 +677,29 @@ class Opening:
 
     # What it writes --------------------------------------------------------------------------
 
+    def replay(self) -> None:
+        """Put each person's configuration commit on GitHub's branch, in order, onto this build,
+        each keeping its author and message; a commit that doesn't apply stops it before any
+        push."""
+        for key, lease in self.leases.items():
+            if not lease:
+                continue
+            copy = self.copies[key]
+            kept, _ = branches.split_foreign(copy, self.building.base[key], lease)
+            failed = gitops.cherry_pick(copy, kept)
+            if failed is not None:
+                said = gitops.git("log", "-1", "--abbrev=12", "--format=%h %s", failed, cwd=copy)
+                raise Stop(
+                    "failed",
+                    f"Your commit {said.stdout.strip()} in {key} doesn't apply to this build: "
+                    "commit its values again on the new branch. Nothing was pushed.",
+                    reason="configuration-commit",
+                    repository=key,
+                    commit=failed,
+                )
+            if kept:
+                self.built[key] = gitops.head(copy)
+
     def close_stale(self, found: Mapping[str, list[dict]]) -> list[str]:
         """Close your own open pull request of another dp-instance branch in each repository this
         build pushes to, and of this target's branch in one it no longer changes; another
@@ -597,13 +715,18 @@ class Opening:
                 if item["author"] != self.viewer(key):
                     self.screen.note(self.others(item, key))
                     continue
+                why = (
+                    f"{self.title} no longer changes {key}"
+                    if item["branch"] == own
+                    else f"{self.title} replaces {item['branch']}"
+                )
                 github.close(
                     self.copies[key],
                     self.url(key),
                     item["number"],
-                    f"Closed by dp-instance: {self.title} no longer changes this repository.",
+                    f"Closed by dp-instance: {why}.",
                 )
-                self.screen.note(f"Closed {item['url']}: {self.title} no longer changes {key}.")
+                self.screen.note(f"Closed {item['url']}: {why}.")
                 closed.append(item["url"])
         return closed
 
@@ -648,6 +771,7 @@ class Opening:
         self.refuse_others(found)
         self.refuse_foreign()
         self.refuse_moved()
+        self.replay()
         self.close_stale(found)
         opened: dict[str, dict] = {}
         pushed: list[str] = []
@@ -663,7 +787,11 @@ class Opening:
         }
         # An idle rerun leaves each description as it is, with any edit made in GitHub; one that
         # pushes or opens a pull request writes each, so every one names it.
-        describing = not all(same.values()) or not all(held_now.values())
+        needing = self.building.needing(self.built)
+        # A build that left settings needing a value keeps each list current as values land.
+        describing = (
+            not all(same.values()) or not all(held_now.values()) or bool(self.building.needs_values)
+        )
         try:
             for key, commit in self.built.items():
                 branch = self.building.branch_of(key)
@@ -673,7 +801,8 @@ class Opening:
                     self.push(key, commit)
                     pushed.append(key)
                 held = held_now[key]
-                title, body = pull_title(self.manifest, key), self.body(key)
+                ref = self.building.refs.get(key)
+                title, body = pull_title(self.manifest, key, ref), self.body(key, needing)
                 if held:
                     if describing:
                         github.describe(
@@ -712,9 +841,10 @@ class Opening:
             f"`{self.command}` to finish it"
         )
 
-    def body(self, repository: str) -> str:
-        """A pull request's description: what it changes and its release notes, its sibling pull
-        requests, then the files the build restored over an edit."""
+    def body(self, repository: str, needing: Sequence[dict] = ()) -> str:
+        """A pull request's description: what it changes and its release notes, each of its
+        settings needing your value, its sibling pull requests, then the files the build
+        restored over an edit."""
         building = self.building
         restored = [
             f"- {key}: {span(path)}"
@@ -722,7 +852,21 @@ class Opening:
             for key, paths in building.restored.items()
             for path in dict.fromkeys(paths)
         ]
+        own = [item for item in needing if item["repository"] == repository]
+        needs = (
+            [
+                NEEDS_VALUES,
+                *(f"- `{item['file']}`: `{dotted(item['path'])}`" for item in own),
+                "",
+                f"Commit each value on {self.building.branch_of(repository)}, then run "
+                f"`dp-instance plan {self.option} --update-prs`.",
+                "",
+            ]
+            if own
+            else []
+        )
         rest = [
+            *needs,
             f"One of the pull requests of {self.title}, one per repository it changes. {TOGETHER}",
             "",
             f"`dp-instance plan {self.option} --update-prs` writes the plan in a comment.",
@@ -732,8 +876,8 @@ class Opening:
     def what(self, repository: str) -> list[str]:
         """What the pull request changes, and its release notes."""
         building = self.building
-        old = building.recorded[repository].commit[:12]
-        new = self.manifest.sources[repository][:12]
+        old = building.held[repository].commit[:12]
+        new = self.manifest.templates[repository].commit[:12]
         start = f" from Platform {building.start}" if building.start else ""
         lines = [
             f"Brings {self.instance.key}'s {repository} to {self.title}{start}: {old} → {new}."
@@ -795,7 +939,10 @@ class Opening:
 
 
 def opened_result(
-    building: Preparing, opened: Mapping[str, dict], states: Mapping[str, str] | None
+    building: Preparing,
+    opened: Mapping[str, dict],
+    states: Mapping[str, str] | None,
+    needs: Sequence[dict] = (),
 ) -> Result:
     """End a prepare that opened its pull requests: changes while any is left to merge or was
     closed while auto-merge waited, no-changes once every one merged."""
@@ -839,7 +986,7 @@ def opened_result(
         "prepare",
         status,
         message,
-        {"run": building.record.id, "pull_requests": requests},
+        {"run": building.record.id, "pull_requests": requests, "needs_values": list(needs)},
         tuple(
             Left(None, CHANGE, f"{key}: {url} {'closed' if url in closed else 'to merge'}")
             for key, url in left.items()
@@ -858,9 +1005,17 @@ def nothing_to_prepare(session: Session, run: Record, target: Manifest) -> Resul
     return Result("prepare", NO_CHANGES, message, {"run": run.id})
 
 
-def not_pushed(building: Preparing, option: str) -> Result:
+def not_pushed(building: Preparing, option: str, needs: Sequence[dict] = ()) -> Result:
     """End a prepare without `--open-prs`: what it built, and the command that opens it."""
     message = f"Nothing pushed. dp-instance prepare {option} --open-prs opens its pull requests."
     building.record.complete(CHANGES, message)
     building.screen.ending(CHANGES, message)
-    return Result("prepare", CHANGES, message, {"run": building.record.id})
+    return Result(
+        "prepare", CHANGES, message, {"run": building.record.id, "needs_values": list(needs)}
+    )
+
+
+def branch_refs(named: Mapping[str, str] | None) -> dict[str, str]:
+    """The branch each source `--source` named was taken from, which its pull request's title
+    carries; a commit named by its SHA has none."""
+    return {key: ref for key, ref in (named or {}).items() if not gitops.COMMIT.fullmatch(ref)}

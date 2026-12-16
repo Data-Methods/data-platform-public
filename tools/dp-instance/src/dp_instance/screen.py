@@ -431,6 +431,8 @@ class Screen:
         self.waited = 0.0
         # Which parts of the header have shown, and the run record the ending names.
         self._opened = False
+        # Each checkout behind `main` on GitHub, which the header names under its first lines.
+        self.stale: list[str] = []
         self._works_on = False
         # Whether the header's first part was printed last, so what the command works on follows it.
         self._header_last = False
@@ -690,6 +692,8 @@ class Screen:
             self._opened = True
             self.blank()
             self.print(Text(first[0], style="bold"), *(Text(part) for part in first[1:]))
+            for line in self.stale:
+                self.print(Text(line, style="orange1"))
             self._header_last = True
         if works_on and not self._works_on:
             self._works_on = True

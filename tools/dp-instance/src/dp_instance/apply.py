@@ -6,8 +6,8 @@ step's plan, and applies nothing if that plan ends in error. Then it shows what 
 asks, and applies each step with its saved plan (`walk.applying`).
 
 However it ends, no saved plan is left in the run's folder, nor one an earlier apply left,
-because each holds state and sensitive values. `main` that matches no one release, as an upgrade
-merged in part leaves, is refused.
+because each holds state and sensitive values. `main` whose records name more than one Platform
+Version, as an upgrade merged in part leaves, is refused.
 
 With `--component` it plans and applies that component's steps alone (`one_component`): the
 components it left out stay behind `main`. With `--step` it plans and applies one step alone the
@@ -19,10 +19,9 @@ from __future__ import annotations
 
 import json
 
-from . import applied, installed, one_component, places, running, runs, targets
+from . import active, applied, installed, one_component, places, running, targets
 from .components import Log
-from .instance import listed_components, listed_release
-from .manifest import Manifest, published, version_key
+from .instance import listed_components
 from .outcome import CHANGES, ERROR, NO_CHANGES, Result, Stop
 from .record import Record, now, runs_folder
 from .screen import grouped
@@ -35,57 +34,23 @@ from .walk.planning import Ending, Planning, discard_saved, end
 COMMAND = "dp-instance apply"
 
 
-def check_names_every_repository(session: Session, manifest: Manifest) -> None:
-    """Stop when a mapped repository's template isn't in the release `main` records.
-
-    A run never leaves a repository out. When a later published release includes it, preparing
-    the next release is the next step.
-    """
-    unnamed = sorted(key for key in session.instance.components if manifest.repository(key) is None)
-    if not unnamed:
-        return
-    stable = published(manifest.origin)
-    release = f"{'' if stable else 'candidate '}Platform {manifest.platform_version}"
-    later = "A later Platform Version" if stable else "A later candidate"
-    templates, it, they = (
-        ("template", "it", "it") if len(unnamed) == 1 else ("templates", "them", "they")
-    )
-    including = [
-        version
-        for version, document in (session.releases.documents() if stable else [])
-        if version_key(version) > version_key(manifest.platform_version)
-        and isinstance(document.get("sources"), dict)
-        and any(key in document["sources"] for key in unnamed)
-    ]
-    upcoming = (
-        targets.next_release(session.releases, manifest.platform_version) if including else None
-    )
-    upgrade = targets.upgrade_said(session.releases, upcoming) if upcoming is not None else ""
-    raise Stop(
-        "failed",
-        f"{release}, which this instance's main records, doesn't include the {templates} of "
-        f"{', '.join(unnamed)}, which the map holds; nothing has changed. {later} that includes {it} "
-        f"deploys {it}; until then, {they} can't be applied.{upgrade}",
-        reason="not-in-release",
-        unnamed=unnamed,
-    )
-
-
 def _part_checked(
     planning: Planning,
     outputs: applied.Outputs,
-    release: Manifest,
     key: str,
     step: str | None,
     mains: dict[str, str],
 ) -> tuple[dict, dict[str, str | None]]:
     """What the platform applied, and each component's applied commit, once an apply of one
-    component or one step passes its checks: the component is deployed, every component is at
+    component or one step passes its checks: the component is listed, every component is at
     the Platform Version `main` records, and the step is one its component declares."""
     instance, copies = planning.session.instance, planning.copies
+    one_component.check_named(key, planning.repositories, step)
     before, at = applied.checked(outputs, set(listed_components(copies)))
-    one_component.check_named(key, release, copies, before, step)
-    one_component.refuse_other_version(instance, planning.release, before, copies, mains)
+    planning.refuse_off(key)
+    one_component.refuse_other_version(
+        instance, planning.manifest, planning.held, before, copies, mains
+    )
     if step:
         # A name its component doesn't declare, read from that declaration alone.
         planning.node(step)
@@ -142,9 +107,7 @@ def _left_behind(
             raise Stop("failed", "interrupted")
         try:
             with screen.busy("Reading the Component Outputs"):
-                after = applied.attempt(
-                    session.instance, planning.release, planning.copies, planning.log
-                )
+                after = applied.attempt(session.instance, planning.copies, planning.log)
         except KeyboardInterrupt:
             raise Stop("failed", "interrupted") from None
         if after.found is None:
@@ -209,14 +172,10 @@ def apply(session: Session, component: str | None = None, step: str | None = Non
     named_alone = step is not None and len(step.split("/")) != 3
     flag = f"--{'step' if step else 'component'} {alone}" if alone else ""
     command = " ".join(part for part in (COMMAND, flag) if part)
-    if dropped := runs.drop_earlier_prepared(instance):
-        screen.note(dropped)
     screen.reading("Reading the instance's repositories")
-    commits, copies = places.mains(instance)
-    runs.refuse_earlier(runs.settle_earlier(session, copies, commits), command)
-    manifest = targets.manifest_of(session.releases, places.records(copies), session.stored)
-    targets.refuse_below(manifest)
-    check_names_every_repository(session, manifest)
+    commits, copies = session.mains()
+    manifest, standing = targets.on_main(active.on_main(copies), session.releases)
+    targets.refuse_older(session.releases, standing)
     record = Record.new(
         runs_folder(instance.state),
         "apply",
@@ -233,17 +192,16 @@ def apply(session: Session, component: str | None = None, step: str | None = Non
     for run_folder in runs_folder(instance.state).glob("*/"):
         discard_saved(run_folder)
     session.name(record)
-    release = listed_release(manifest, copies)
     with screen.busy("Reading the Component Outputs"):
-        outputs = applied.attempt(instance, manifest, copies, Log(record.log_path))
-    runs_now = running.said(instance, session.releases, manifest, outputs, copies, session.stored)
+        outputs = applied.attempt(instance, copies, Log(record.log_path))
+    runs_now = running.said(instance, session.releases, outputs, copies)
     screen.header(
         instance.key,
         runs_now,
         works_on=running.works_on("Applying main", targets.title(manifest), runs_now),
     )
     session.say_on_lock(runs_now)
-    merged = running.merged(instance, manifest, outputs, copies, commits)
+    merged = running.merged(instance, outputs, copies, commits)
     screen.section(running.MERGED, merged.lines())
     screen.run_record(session.relative(record.folder) + "/")
     screen.emit(
@@ -264,7 +222,7 @@ def apply(session: Session, component: str | None = None, step: str | None = Non
     # The one component the apply works on, the step's when it applies one step.
     key = one_component.component_of(step) if step else component
     if key is not None:
-        before, at = _part_checked(planning, outputs, release, key, step, commits)
+        before, at = _part_checked(planning, outputs, key, step, commits)
     try:
         places.tidy(instance)
         graph = whole = planning.graph(planning.declarations())

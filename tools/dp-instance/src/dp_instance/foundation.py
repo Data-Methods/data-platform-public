@@ -1,14 +1,15 @@
-"""`dp-instance initial-deployment init|plan|apply`: a new Platform Instance's first deployment,
-of what its Terraform state account needs, and the work done once for the whole instance.
+"""`dp-instance foundation init|plan|apply`: a new Platform Instance's Foundation, what its
+Terraform state account needs and the work done once for the whole instance.
 
-`init` takes the instance's own repository on GitHub, which must be empty, since the platform
-adopts it only while it is. It gets the Infrastructure template into a new checkout named after
-that repository (see `new_checkout`), sets the repository as its `origin`, copies the template's
-sample configuration into its `config/` with the repository's address, commits that as the
-baseline on `main`, so the instance's own configuration is the commits after it, and writes the
-repository map. Then it stops for you to write and commit the configuration; `apply` deploys
-only what is committed. Its run record keeps the release's manifest, so the commands after it
-know a candidate.
+`init` takes the instance's own repository on GitHub, which must be empty, or kept by a teardown
+with a `main` that names this instance, its address and the template, at the target's Platform
+Version or an older one (`new_checkout.refuse_unkept`). It gets the Infrastructure template into a
+new checkout named after that repository (see `new_checkout`), sets the repository as its `origin`,
+copies the template's sample configuration into each empty folder of its `config/` with the
+repository's address, commits that as the baseline on `main`, so the instance's own configuration
+is the commits after it, and writes the repository map. On a kept repository the baseline is one
+commit on top of its `main`, which keeps its `config/`. Then it stops for you to write and commit the configuration; `apply` deploys
+only what is committed. Its run record keeps the release's manifest.
 
 `plan` first runs Infrastructure's preflight from that checkout, and plans nothing when it doesn't
 pass. `plan` and `apply` are dp-instance's walk over Infrastructure's steps, in that checkout, through
@@ -21,9 +22,20 @@ replaces. A check that blocks and didn't pass stops the walk; at a terminal `r` 
 once its work is done. Run again once the state has moved, the walk takes only the steps after
 the move. However the apply ends, no saved plan is left.
 
+`destroy` is the mirror of `apply`, in the same checkout. While the state is in its account it
+holds the run lock and refuses, naming what is left, unless the Component Outputs record no
+component but Infrastructure and no Infrastructure step outside the Foundation that still
+publishes an output: `dp-instance destroy --instance` removes those first. Then it destroys the
+Foundation's steps after the move, newest first, while their state is still in its account: the
+repository's rulesets go, and the repository is forgotten and stays on GitHub. Then it applies
+the destroy of `state-move`, which moves the state and Infrastructure's record back into the
+checkout, and lets the lock go, since it lives in the account the teardown removes. Then it
+destroys each step before the move, newest first, as `dp-instance destroy` does, the Key Vaults'
+purge included. Run again after a stop, it takes up where it stopped.
+
 Each keeps a run record in `.dp-instance/runs/` of the folder that holds the checkout. Once the
 component says the state is in its account, the walk creates the instance's shared state there
-and takes the run lock, which lives in it. Once the initial deployment is finished, the apply
+and takes the run lock, which lives in it. Once the Foundation is deployed, the apply
 keeps this workstation's template keys in the Platform Infrastructure Key Vault.
 """
 
@@ -34,18 +46,18 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from . import (
+    active,
     applied,
     gitops,
     membership,
     new_checkout,
-    places,
     running,
     synced,
     targets,
     template_access,
 )
 from .components import Log
-from .declaration import INTERFACE, Declaration
+from .declaration import Declaration
 from .declaration import InitialDeployment as InitialDeploymentDeclared
 from .instance import (
     INFRASTRUCTURE,
@@ -55,17 +67,17 @@ from .instance import (
     stored_path,
     unmapped_infrastructure,
 )
-from .manifest import Manifest, family, parse, published
 from .outcome import NO_CHANGES, Result, Stop, failed, naming
 from .preflight import Check, Preflights, preflights_passed
-from .record import Record, records, runs_folder
+from .record import Record, runs_folder
 from .screen import Block, Screen
 from .sequence import Node, order
 from .session import Options, Session, releases_of
-from .shared import Location, Shared, Stored
-from .walk.applying import APPLIED, Applied, Applying, moved
+from .shared import Location, Shared
+from .walk import destroying
+from .walk.applying import APPLIED, APPROVED_DESTROYS, Applied, Applying, moved
 from .walk.graph import Graph, graph
-from .walk.planning import Planning, discard_saved, end, planned_ending
+from .walk.planning import Ending, Planning, discard_saved, end, planned_ending
 
 # The component and command that declare the initial deployment.
 COMPONENT = "infrastructure"
@@ -75,11 +87,14 @@ COMPONENT_SETUP = Path("config/infrastructure/component_setup.json")
 # How long the state account has to answer the header's read, in seconds.
 ANSWERS_WITHIN = 5
 # The kinds of run this command keeps.
-INIT = "initial-deployment-init"
-PLAN = "initial-deployment-plan"
-APPLY = "initial-deployment-apply"
+INIT = "foundation-init"
+PLAN = "foundation-plan"
+APPLY = "foundation-apply"
+DESTROY = "foundation-destroy"
+KINDS = {"plan": PLAN, "apply": APPLY, "destroy": DESTROY}
+DOING = {"plan": "Planning", "apply": "Applying", "destroy": "Destroying"}
 FINISHED = (
-    "The initial deployment is finished, and main is on GitHub. `dp-instance apply` deploys the rest "
+    "The Foundation is deployed, and main is on GitHub. `dp-instance apply` deploys the rest "
     "of the platform."
 )
 
@@ -113,19 +128,6 @@ def _instance_key(given: str | None) -> str:
     raise failed(f"This workstation has no instance's key for {INFRASTRUCTURE}; nothing was made.")
 
 
-def _empty(repository: str) -> None:
-    """Refuse a repository that can't be read, or that has any commit."""
-    try:
-        listed = gitops.remote_git("ls-remote", repository)
-    except Stop as stop:
-        raise failed(f"{repository} can't be read: {stop.message} Nothing was made.") from None
-    if listed.stdout.strip():
-        raise failed(
-            f"{repository} has commits already. The instance's repository starts empty, since the "
-            "platform adopts it only while it is; nothing was made."
-        )
-
-
 def _write_repository(checkout: Path, repository: str) -> None:
     """Name the repository in Infrastructure's `component_setup.json`, keeping the rest."""
     path = checkout / COMPONENT_SETUP
@@ -157,7 +159,7 @@ def init(
     held = Instance.locate(root)
     if held is not None:
         raise failed(
-            f"{held} holds an instance's repository map: initial-deployment init starts a new instance, "
+            f"{held} holds an instance's repository map: foundation init starts a new instance, "
             "in a folder of its own; nothing was made."
         )
     if not membership.ADDRESS.fullmatch(repository):
@@ -177,18 +179,17 @@ def init(
         )
         if to is None:
             raise failed(
-                f"No published Platform Version speaks contract number {INTERFACE}, which this "
-                "dp-instance runs: name one, or a Candidate Manifest file, with --to; nothing was "
-                "made."
+                "No published Platform Version has a manifest this dp-instance reads: name one, "
+                "or a Candidate Manifest file, with --to; nothing was made."
             )
-    manifest, channel = targets.target(releases, to)
-    found = new_checkout.source(releases, manifest, channel, INFRASTRUCTURE)
+    manifest = targets.target(releases, to)
+    found = new_checkout.source(manifest, INFRASTRUCTURE)
     release = targets.title(manifest)
     record = Record.new(
         runs_folder(state_folder(root)),
         INIT,
         None,
-        f"initial-deployment init: {release}, into {destination.name}",
+        f"foundation init: {release}, into {destination.name}",
         manifest_origin=manifest.origin,
         repository=repository,
     )
@@ -199,27 +200,31 @@ def init(
     screen.begin("the checkout")
     try:
         with screen.busy(f"Reading {repository}"):
-            _empty(repository)
-        new_checkout.make(screen, instance, found, destination, [])
-        gitops.git("remote", "add", "origin", repository, cwd=destination)
-        new_checkout.sample(screen, destination)
+            kept_main = new_checkout.kept(repository)
+
+        def check(fetched: Path) -> None:
+            new_checkout.refuse_unkept(fetched, repository, instance, COMPONENT, found, url=True)
+
+        new_checkout.make(screen, instance, found, destination, [], check if kept_main else None)
+        if kept_main:
+            new_checkout.on_kept(destination, repository)
+        else:
+            gitops.git("remote", "add", "origin", repository, cwd=destination)
+        new_checkout.sample(screen, destination, instance)
         _write_repository(destination, repository)
         mapped = Mapped(
             destination.resolve(), stored_path(root, destination), repository, INFRASTRUCTURE
         )
         Instance(root, instance, [mapped]).save()
         gitops.git("add", "--all", cwd=destination)
-        gitops.git(
-            "commit",
-            "--quiet",
-            "-m",
-            f"{release}: the template and its sample configuration",
-            cwd=destination,
+        what = (
+            "the template on the kept repository, its configuration kept"
+            if kept_main
+            else "the template and its sample configuration"
         )
+        gitops.git("commit", "--quiet", "-m", f"{release}: {what}", cwd=destination)
         commit = gitops.git("rev-parse", "HEAD", cwd=destination).stdout.strip()
-        screen.labelled(
-            "Baseline:", f"main at {commit[:12]}, the template and its sample configuration"
-        )
+        screen.labelled("Baseline:", f"main at {commit[:12]}, {what}")
     except Stop as stop:
         record.stop("failed", stop.detail.get("reason", stop.status), stop.message)
         raise
@@ -241,7 +246,7 @@ def init(
         "origin": repository,
         "run": record.id,
     }
-    return Result("initial-deployment init", NO_CHANGES, message, detail)
+    return Result("foundation init", NO_CHANGES, message, detail)
 
 
 # plan and apply ---------------------------------------------------------------------------
@@ -305,40 +310,23 @@ def _location(checkout: Path) -> Location:
         ) from None
 
 
-def _share(checkout: Path, manifest: Manifest) -> None:
-    """Create the instance's shared state, or stop naming the command that creates it, and store
-    the manifest a candidate's deployment runs, which no published release holds."""
+def _share(checkout: Path) -> None:
+    """Create the instance's shared state, or stop naming the command that creates it."""
     shared = Shared.at(_location(checkout))
     try:
         shared.create()
         shared.ready()
-        if not published(manifest.origin):
-            shared.add_manifest(manifest, None, family(manifest.platform_version), ())
     except Stop as stop:
         raise failed(
             naming(
-                f"The initial deployment's Terraform state is in its account. {stop.message}",
+                f"The Foundation's Terraform state is in its account. {stop.message}",
                 shared.creation,
             )
         ) from None
 
 
-def _init_manifest(state: Path) -> list[Stored]:
-    """The manifest the instance's `initial-deployment init` set the checkout up at, as its run
-    keeps it, which for a candidate no published release holds; none when it can't be read."""
-    found = next(iter(records(state, (INIT,))), None)
-    if found is None:
-        return []
-    origin = str(found.data.get("manifest_origin") or found.manifest_path)
-    try:
-        manifest = parse(found.manifest_path.read_text(encoding="utf-8"), origin)
-    except (OSError, Stop):
-        return []
-    return [Stored(Path(origin).name, manifest, {})]
-
-
-class InitialDeployment:
-    """One `initial-deployment plan` or `apply`: dp-instance's walk over Infrastructure's steps
+class Foundation:
+    """One `foundation plan` or `apply`: dp-instance's walk over Infrastructure's steps
     through the step its initial deployment ends at."""
 
     def __init__(self, session: Session, operation: str, checkout: Path):
@@ -347,18 +335,14 @@ class InitialDeployment:
         self.operation = operation
         self.checkout = checkout
         self.copies = {INFRASTRUCTURE: checkout}
-        self.manifest = targets.manifest_of(
-            session.releases,
-            places.records(self.copies),
-            lambda: _init_manifest(session.instance.state),
-        )
+        self.manifest, _ = targets.on_main(active.on_main(self.copies), session.releases)
         self.record = Record.new(
             runs_folder(session.instance.state),
-            PLAN if operation == "plan" else APPLY,
+            KINDS[operation],
             None,
-            f"initial-deployment {operation}: Infrastructure's steps through its initial deployment",
+            f"foundation {operation}: Infrastructure's steps through its initial deployment",
             manifest_origin=self.manifest.origin,
-            command=f"dp-instance initial-deployment {operation}",
+            command=f"dp-instance foundation {operation}",
             checkout=str(checkout),
         )
         self.record.manifest_path.write_text(self.manifest.text, encoding="utf-8")
@@ -370,7 +354,7 @@ class InitialDeployment:
     def lock(self) -> None:
         """Take the run lock, which lives in the state account, once."""
         if not self.locked:
-            self.held.enter_context(self.session.locked(f"initial-deployment {self.operation}"))
+            self.held.enter_context(self.session.locked(f"foundation {self.operation}"))
             self.session.name(self.record)
             self.locked = True
 
@@ -401,9 +385,8 @@ class InitialDeployment:
 
     def header(self, runs: str) -> None:
         """Show the command's opening, once."""
-        doing = "Planning" if self.operation == "plan" else "Applying"
         works_on = running.works_on(
-            f"{doing} initial deployment", targets.title(self.manifest), runs
+            f"{DOING[self.operation]} the Foundation", targets.title(self.manifest), runs
         )
         self.screen.header(self.session.instance.key, runs, works_on=works_on)
 
@@ -425,17 +408,12 @@ class InitialDeployment:
                     return running.UNKNOWN
             except Stop:
                 return running.UNKNOWN
-            outputs = applied.attempt(session.instance, self.manifest, self.copies)
-            return running.said(
-                session.instance,
-                session.releases,
-                self.manifest,
-                outputs,
-                self.copies,
-                lambda: _init_manifest(session.instance.state),
-            )
+            outputs = applied.attempt(session.instance, self.copies)
+            return running.said(session.instance, session.releases, outputs, self.copies)
 
     def walk(self) -> Result:
+        if self.operation == "destroy":
+            return self.teardown()
         if self.operation == "apply":
             self.header(self.runs())
         planning = Planning(
@@ -461,7 +439,7 @@ class InitialDeployment:
         self.move = initial.move
         moved = self.moved(planning, initial.move)
         if moved:
-            _share(self.checkout, self.manifest)
+            _share(self.checkout)
             self.lock()
             # Once the state is in its account, the Component Outputs hold what is published.
             planning = Planning(
@@ -485,7 +463,7 @@ class InitialDeployment:
                 planning,
                 walked,
                 opening,
-                command="dp-instance initial-deployment apply",
+                command="dp-instance foundation apply",
                 auto_approve=self.session.options.auto_approve,
                 finish=lambda: template_access.store(
                     self.screen, self.session.instance.root, self.session.instance.key
@@ -497,13 +475,101 @@ class InitialDeployment:
         finished = ending.status == NO_CHANGES and (moved or not planned)
         if finished:
             ending.message = FINISHED
-        # Once the initial deployment is finished, its plan says so, as its apply does.
+        # Once the Foundation is deployed, its plan says so, as its apply does.
         return end(
             planning,
-            f"initial-deployment {self.operation}",
+            f"foundation {self.operation}",
             ending,
             planned=planned and not finished,
         )
+
+    def planning(
+        self, *, published: set[str] | None = None, outputs: applied.Outputs | None = None
+    ) -> Planning:
+        """A walk over Infrastructure's steps in the checkout, its plans saved."""
+        return Planning(
+            self.session,
+            self.record,
+            self.manifest,
+            self.copies,
+            saving=True,
+            only=frozenset({COMPONENT}),
+            published=published,
+            outputs=outputs,
+        )
+
+    def teardown(self) -> Result:
+        """The Foundation's destroy: while the state is in its account, the Foundation's steps
+        after the move, newest first, then the move back; then the destroy of each step before
+        the move, newest first."""
+        self.header(self.runs())
+        planning = self.planning(published=set())
+        declarations = planning.declarations()
+        found = declarations.get((INFRASTRUCTURE, COMPONENT))
+        initial = found.initial_deployment if found is not None else None
+        if initial is None:
+            raise failed(f"{COMMAND} declares no initial deployment.")
+        nodes = order(planning.repositories, declarations)
+        at = [node.step.name for node in nodes].index(initial.move)
+        if self.moved(planning, initial.move):
+            self.lock()
+            outputs = applied.attempt(self.session.instance, self.copies, Log(self.record.log_path))
+            _refuse_left(outputs.taken(), nodes)
+            planning = self.planning(outputs=outputs)
+            # The repository's steps, whose state is in the account; its checks undo nothing.
+            after = {
+                node.id
+                for node in nodes[at + 1 :]
+                if node.step.destroy == destroying.FOUNDATION and not node.step.check
+            }
+            ending = self.destroy(planning, nodes, {nodes[at].id, *after})
+            if ending.status != NO_CHANGES:
+                return end(planning, "foundation destroy", ending, planned=False)
+            # The lock lives in the state account, which the steps before the move remove.
+            self.held.close()
+            self.locked = False
+            planning = self.planning(published=set())
+        # The move comes first again: it finishes a move back that stopped once the state was
+        # here, and plans nothing otherwise.
+        through = nodes[: at + 1]
+        ending = self.destroy(
+            planning,
+            through,
+            {
+                node.id
+                for node in through
+                if destroying.destroyable(node) or node.step.destroy == destroying.FOUNDATION
+            },
+        )
+        if ending.status == NO_CHANGES:
+            ending.message = (
+                "The Foundation is destroyed. The Client Infrastructure Repository stays on "
+                "GitHub with its content, forgotten: foundation init and apply take it up again."
+            )
+        return end(planning, "foundation destroy", ending, planned=False)
+
+    def destroy(self, planning: Planning, steps: tuple[Node, ...], ids: set[str]) -> Ending:
+        """Plan the Foundation's destroy of the steps ``ids``, newest first, ask once and apply
+        it, as `dp-instance destroy` does."""
+        walked = destroying.graph(steps, graph(steps, set()).edges, ids, foundation=True)
+        options = self.session.options
+        if options.approve_destroys:
+            # Empty until the walk lets a destroy through, so the record says the flag was given.
+            self.record.data.setdefault(APPROVED_DESTROYS, [])
+        self.record.save()
+        planning.open()
+        planned = planning.run(walked)
+        return Applying(
+            planning,
+            walked,
+            planned,
+            command="dp-instance foundation destroy",
+            auto_approve=options.auto_approve,
+            approve_destroys=options.approve_destroys,
+            marking=False,
+            deregistering=frozenset(),
+            destroying=True,
+        ).walk()
 
     def preflight(self, declared: Declaration) -> str | None:
         """Run Infrastructure's preflight from the checkout, with the messages `dp-instance
@@ -556,15 +622,46 @@ class InitialDeployment:
         if not moved:
             return walked
         # From the whole order, since the graph leaves out the steps switched off.
-        after = {node.id for node in nodes[names.index(initial.move) + 1 :]}
-        return walked.part(after)
+        rest = nodes[names.index(initial.move) + 1 : names.index(initial.through) + 1]
+        part = walked.part({node.id for node in rest})
+        if rest and not part.nodes:
+            raise failed(
+                f"Every step of {COMMAND}'s initial deployment after its move is switched off: "
+                f"{', '.join(node.step.name for node in rest)}. Nothing has changed."
+            )
+        return part
 
     def applied(self, node: Node, ended: Applied) -> None:
         """Once the move has applied, the state is in its account: create the shared state there
         and take the run lock."""
         if node.step.name == self.move and ended.status == APPLIED and not self.locked:
-            _share(self.checkout, self.manifest)
+            _share(self.checkout)
             self.lock()
+
+
+def _refuse_left(found: dict, nodes: tuple[Node, ...]) -> None:
+    """Refuse the Foundation's destroy while the Component Outputs record another component, or
+    an output of an Infrastructure step outside the Foundation, naming what is left."""
+    components = sorted(applied.registered(found) - {COMPONENT})
+    published = applied.published(found)
+    steps = [
+        node.step.name
+        for node in nodes
+        if node.step.destroy != destroying.FOUNDATION
+        and any(f"{COMPONENT}/{name}" in published for name in node.step.outputs)
+    ]
+    left = [
+        *components,
+        *(f"{COMPONENT}/{step}" for step in steps),
+    ]
+    if left:
+        raise failed(
+            naming(
+                f"{', '.join(left)} {'is' if len(left) == 1 else 'are'} still deployed: the "
+                "Foundation goes last. Nothing has changed.",
+                "dp-instance destroy --instance",
+            )
+        )
 
 
 def _committed(checkout: Path) -> None:
@@ -581,10 +678,15 @@ def _committed(checkout: Path) -> None:
 
 def plan(screen: Screen, start: Path, options: Options) -> Result:
     checkout, root = _checkout(start)
-    return InitialDeployment(Session(options, root, screen=screen), "plan", checkout).run()
+    return Foundation(Session(options, root, screen=screen), "plan", checkout).run()
 
 
 def apply(screen: Screen, start: Path, options: Options) -> Result:
     checkout, root = _checkout(start)
     _committed(checkout)
-    return InitialDeployment(Session(options, root, screen=screen), "apply", checkout).run()
+    return Foundation(Session(options, root, screen=screen), "apply", checkout).run()
+
+
+def destroy(screen: Screen, start: Path, options: Options) -> Result:
+    checkout, root = _checkout(start)
+    return Foundation(Session(options, root, screen=screen), "destroy", checkout).run()

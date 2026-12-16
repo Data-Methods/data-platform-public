@@ -31,6 +31,10 @@ INTERFACE: int = CONTRACT["runs"]
 # Who does a step's work: the platform, or someone outside, whose work the step checks.
 DEPLOY = "deploy"
 CHECK = "check"
+# A step's destroy that is work of its own, such as deleting a secret.
+FUNCTION = "function"
+# A check's destroy that checks work done outside, such as a record removed from a hub's DNS.
+ITEMS = "items"
 # Reasons a component's `steps --json` ends in error that dp-instance acts on, and the command
 # each names.
 CONFIGURATION_BEHIND = "configuration-behind"
@@ -74,6 +78,9 @@ class Step:
     outputs: tuple[str, ...] = ()
     # For a check: whether one that doesn't pass holds back the steps that depend on it.
     blocks: bool = False
+    # How its destroy removes what it made: `terraform`, `function`, `makes-nothing`,
+    # `foundation`, `items`, or None for a check with nothing to undo.
+    destroy: str | None = None
 
     @property
     def check(self) -> bool:
@@ -101,11 +108,13 @@ class Declaration:
     command: str
     preflight: str | None
     steps: tuple[Step, ...]
-    # Whether it maintains a Managed Repository.
-    manages: bool = False
+    # The steps whose apply publishes a Managed Repository's adoption state, one per role.
+    adoption_steps: tuple[str, ...] = ()
     # Each component it declares a dependency on, and whether the configuration switches it on;
     # an input from one switched off is absent.
     dependencies: Mapping[str, bool] = field(default_factory=dict)
+    # The components among them it can't run without, which no presence switches off.
+    required: frozenset[str] = frozenset()
     initial_deployment: InitialDeployment | None = None
 
     def step(self, name: str) -> Step | None:
@@ -128,6 +137,7 @@ def _step(data: dict) -> Step:
         ),
         tuple(data.get("outputs") or ()),
         bool(data.get("blocks")),
+        data.get("destroy"),
     )
 
 
@@ -160,12 +170,19 @@ def declaration(document: dict, command: str) -> Declaration:
             component.get("command") or command,
             preflight["description"] if preflight else None,
             tuple(_step(step) for step in document["steps"]),
-            bool(document.get("managed_repositories")),
+            tuple(item["adoption"]["step"] for item in document.get("managed_repositories") or ()),
             {
                 item["component"]: item.get("enabled") is not False
                 for item in document.get("dependencies") or ()
             },
-            InitialDeployment(initial["move"], initial["through"]) if initial else None,
+            required=frozenset(
+                item["component"]
+                for item in document.get("dependencies") or ()
+                if not item.get("optional")
+            ),
+            initial_deployment=InitialDeployment(initial["move"], initial["through"])
+            if initial
+            else None,
         )
     except (KeyError, TypeError, ValueError, AttributeError):
         raise failed(
@@ -188,7 +205,7 @@ def refusal(result: dict, command: str) -> Stop | None:
     if result.get("reason") == LOCAL_STATE:
         return Stop(
             "failed",
-            f"{component}'s initial deployment isn't finished: `dp-instance initial-deployment "
+            f"{component}'s initial deployment isn't finished: `dp-instance foundation "
             "apply` finishes it.",
             reason=LOCAL_STATE,
         )

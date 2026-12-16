@@ -16,21 +16,35 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
-from . import adoption, applied, github, places, record, runs, sources, targets, template_sources
-from .instance import SourceRecord, listed_release
-from .manifest import Manifest, family, version_key
+from . import (
+    active,
+    adoption,
+    applied,
+    github,
+    installed,
+    listing,
+    places,
+    record,
+    sources,
+    targets,
+    template_sources,
+)
+from .active import Held
+from .instance import SourceRecord, walked
+from .manifest import Manifest
 from .outcome import Result, Stop
 from .preparing import (
     Opening,
+    branch_refs,
     build,
-    carried,
     differing,
     not_pushed,
     nothing_to_prepare,
     opened_result,
+    say_needs,
 )
 from .record import Record, now
-from .screen import grouped
+from .screen import Screen, grouped
 from .session import Session
 
 
@@ -51,7 +65,50 @@ def _check_mains(copies: Mapping[str, Path]) -> None:
     )
 
 
-def _check_adoption(session: Session, manifest: Manifest, copies: dict[str, Path]) -> None:
+def _registered(session: Session, copies: dict[str, Path], why: str) -> set[str]:
+    """Each component the Component Outputs record; one that can't be read stops, saying ``why``
+    they are read."""
+    try:
+        return applied.registered(applied.attempt(session.instance, copies).taken())
+    except Stop as stop:
+        raise Stop(
+            "failed",
+            f"The Component Outputs couldn't be read now: {stop.message} {why}; nothing has changed.",
+            reason="outputs-unread",
+        ) from None
+
+
+def _check_dropped(session: Session, target: Manifest, start: str, copies: dict[str, Path]) -> None:
+    """Refuse an upgrade to a release that leaves out a mapped repository's template: while one
+    of its components is deployed, until it is switched off and destroyed on the current release;
+    then until its entries leave `components.json` and `setup` maps it no more."""
+    dropped = sorted(key for key in copies if key not in target.templates)
+    if not dropped:
+        return
+    deployed = _registered(session, copies, "An upgrade reads which components are deployed")
+    release = f"Platform {target.platform_version}"
+    for template in dropped:
+        keys = [item.key for item in listing.read(template, copies[template]).components]
+        running = [key for key in keys if key in deployed]
+        if running:
+            said = " and ".join(running)
+            message = (
+                f"{release} doesn't include {template}, whose {said} {'is' if len(running) == 1 else 'are'} "
+                f"deployed. Set {'it' if len(running) == 1 else 'them'} `enabled: false` in "
+                f"components.json and apply on Platform {start} first; once destroyed, delete "
+                f"{'its entry' if len(running) == 1 else 'their entries'} and run `dp-instance "
+                "setup`. Nothing has changed."
+            )
+        else:
+            message = (
+                f"{release} doesn't include {template}, which the map holds. Delete the entries of "
+                f"{' and '.join(keys)} from components.json and run `dp-instance setup`. Nothing "
+                "has changed."
+            )
+        raise Stop("failed", message, reason="dropped", template=template)
+
+
+def _check_adoption(session: Session, copies: dict[str, Path]) -> None:
     """Refuse an upgrade to another Platform Version until each Managed Repository's Adoption PR from
     the previous upgrade is released, or while one can't be read.
 
@@ -59,12 +116,8 @@ def _check_adoption(session: Session, manifest: Manifest, copies: dict[str, Path
     Repository.
     """
     try:
-        deployed = (
-            applied.registered(applied.attempt(session.instance, manifest, copies).taken())
-            if any(item.key in copies for item in manifest.order)
-            else None
-        )
-        found = adoption.read(session.instance, manifest, copies, deployed)
+        deployed = applied.registered(applied.attempt(session.instance, copies).taken())
+        found = adoption.read(session.instance, copies, deployed)
     except Stop as stop:
         raise Stop(
             "failed",
@@ -103,7 +156,7 @@ def _show_sources(
     gets no line. A compare that can't be read is said and stops nothing."""
     screen, root = session.screen, session.instance.root
     for template, ref in sorted(named.items()):
-        commit, held = target.sources[template], recorded[template]
+        commit, held = target.templates[template].commit, recorded[template]
         said = commit if ref == commit else f"{commit}, {ref}"
         rows = [(template, said), (template, f"replaces {held.commit}")]
         screen.section("Source:", grouped(rows))
@@ -125,23 +178,10 @@ def _show_sources(
             screen.note(f"{template}'s compare with main couldn't be read: {why}.", "orange1")
 
 
-def _remaining(target: Manifest, recorded: Mapping[str, SourceRecord]) -> str | None:
-    """Where an upgrade merged in part starts, when ``target`` is the upgrade: the oldest
-    Platform Version the records name. None when no record is at the target's commit."""
-    if not any(target.sources.get(key) == item.commit for key, item in recorded.items()):
-        return None
-    if any(key not in target.sources for key in recorded):
-        raise targets.part_merged(recorded)
-    versions = [item.platform_version for item in recorded.values() if item.platform_version]
-    if not versions:
-        raise targets.part_merged(recorded)
-    return min(versions, key=version_key)
-
-
 def _guard_sources(
     session: Session,
     target: Manifest,
-    recorded: Mapping[str, SourceRecord],
+    held: Mapping[str, Held],
     copies: Mapping[str, Path],
     named: Mapping[str, str] | None,
     *,
@@ -149,23 +189,21 @@ def _guard_sources(
 ) -> None:
     """Ask before a target replaces a source another person merged, and refuse another person's
     open pull request of a source branch this names; without ``open_prs``, notes only."""
-    releases = session.releases
     replaced = {
         key: item
-        for key, item in recorded.items()
-        if target.sources.get(key) not in (None, item.commit)
-        and not releases.released(key, item.commit)
+        for key, item in held.items()
+        if item.version is None and target.commit(key) not in (None, item.commit)
     }
     if not replaced and not named:
         return
     urls = {key: session.instance.components[key].remote for key in copies}
     if named:
         sources.refuse_open(session, {key: copies[key] for key in named}, urls, refusing=open_prs)
-    found = sources.on_main(session, releases, replaced, copies, urls)
+    found = sources.on_main(session, replaced, copies, urls)
     sources.ask_replace(
         session,
         found,
-        target.sources,
+        {key: entry.commit for key, entry in target.templates.items()},
         put_back=None if named else targets.title(target),
         asking=open_prs,
     )
@@ -189,6 +227,19 @@ def _new_run(session: Session, target: Manifest, command: str, goal: str, on: st
     session.screen.run_record(session.relative(run.folder) + "/")
     session.screen.emit({"event": "run", "run": run.id, "kind": "prepare", "goal": goal})
     return run
+
+
+def _note_same_version(screen: Screen, target: Manifest) -> None:
+    """Note an install at the version the target names, from another commit."""
+    named, origin = target.dp_instance, installed.origin()
+    if named is None or origin is None or installed.version() != named.version:
+        return
+    if origin[1] != named.commit:
+        screen.note(
+            f"This dp-instance {named.version} is installed from {origin[1][:7]}, and "
+            f"{targets.title(target)} names {named.commit[:7]}.",
+            "orange1",
+        )
 
 
 # The command -------------------------------------------------------------------------------
@@ -218,69 +269,63 @@ def prepare(
             instance.root, [mapped.remote for mapped in instance.components.values()]
         )
         session.logins.update(signed_in)
-    dropped = runs.drop_earlier_prepared(instance)
     with screen.timed("Fetching each repository's main"):
-        mains, copies = places.mains(instance, places.PREPARE)
-    with screen.timed("Reading the change dp-instance 8.0.0 opened"):
-        runs.refuse_earlier(runs.settle_earlier(session, copies, mains), command)
+        mains, copies = session.mains(places.PREPARE)
     _check_mains(copies)
-    recorded = places.records(copies)
-    resolved = targets.resolve(releases, recorded, session.stored)
-    on = resolved.manifest if resolved is not None else None
+    held = active.on_main(copies)
+    standing = active.standing(held.values(), releases)
     screen.header(instance.key)
-    if dropped is not None:
-        screen.blank()
-        screen.note(dropped)
-    if on is not None:
-        start = on.platform_version
-    elif aimed is not None and (remaining := _remaining(aimed[0], recorded)) is not None:
-        start = remaining
-    else:
-        raise targets.part_merged(recorded)
+    start = targets.start(standing, aimed, held)
     if named:
-        assert on is not None
-        aimed = template_sources.on_sources(instance, on, recorded, named)
+        on = active.manifest(held, start)
+        aimed = template_sources.on_sources(instance, on, places.records(copies), named)
     assert aimed is not None
-    target, channel = aimed
+    target = aimed
     targets.check_next_stop(start, releases, target)
-    if on is not None:
-        target = carried(target, on, recorded, session)
-    listed_release(target, copies)
-    if target.platform_version != start and on is not None:
-        _check_adoption(session, on, copies)
+    _note_same_version(screen, target)
+    walked(copies)
+    if target.platform_version != start:
+        _check_dropped(session, target, start, copies)
+        _check_adoption(session, copies)
+    refs = branch_refs(named)
     goal = f"prepare: Platform {start} → {targets.title(target)}"
     run = _new_run(session, target, command, goal, f"Platform {start}")
     try:
-        if not differing(target, recorded, copies):
+        upgrading = target.platform_version != standing.at
+        if not differing(
+            target, held, copies, upgrading=upgrading, published_as=standing.published_as
+        ):
             if open_prs:
                 # Your own pull requests of the target's branches change nothing any more.
                 opening = Opening(
-                    build(session, run, target, channel, copies, mains, recorded), {}, option, named
+                    build(session, run, target, copies, mains, held, standing, refs=refs),
+                    {},
+                    option,
+                    named,
                 )
                 opening.close_stale(opening.open_branches())
             return nothing_to_prepare(session, run, target)
-        _guard_sources(session, target, recorded, copies, named, open_prs=open_prs)
+        _guard_sources(session, target, held, copies, named, open_prs=open_prs)
         if named:
-            _show_sources(session, recorded, target, named)
-        building = build(session, run, target, channel, copies, mains, recorded, start=start)
+            _show_sources(session, places.records(copies), target, named)
+        building = build(
+            session, run, target, copies, mains, held, standing, refs=refs, start=start
+        )
         built = building.built()
         building.show(built)
         if not built:
             return nothing_to_prepare(session, run, target)
         if not open_prs:
-            return not_pushed(building, option)
-        if any(not releases.released(key, commit) for key, commit in target.sources.items()):
-            # Stored before any push, so `main` is never on a manifest nothing names.
-            through = resolved.through if resolved is not None else ()
-            session.connect().add_manifest(
-                targets.stored_as(releases, target),
-                dict(named) if named else None,
-                family(start),
-                through,
-            )
+            needs = building.needing(built)
+            say_needs(building, needs, option, opened=False)
+            return not_pushed(building, option, needs)
         opening = Opening(building, built, option, named)
         opened = opening.open()
-        states = opening.auto_merge(opened) if auto_merge else None
-        return opened_result(building, opened, states)
+        # Values a person committed on the branch are kept by the push, so they count.
+        needs = building.needing(opening.built)
+        merging = auto_merge and not needs
+        say_needs(building, needs, option, opened=True, auto_merge=auto_merge and bool(needs))
+        states = opening.auto_merge(opened) if merging else None
+        return opened_result(building, opened, states, needs)
     except Stop as stop:
         raise Stop(stop.status, stop.message, **{**stop.detail, "run": run.id}) from None

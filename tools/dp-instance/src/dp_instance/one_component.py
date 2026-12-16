@@ -1,11 +1,13 @@
 """`plan --component`, `apply --component` and `apply --step`: one component's steps, or one
 step, alone.
 
-Its steps come from the platform's whole graph, cut to them (`Graph.part`): a step of another
-component counts as done, so each of its steps reads what the others have published, and one
-whose input isn't published stops as in any run. A component it reads from whose applied commit
-isn't `main`'s is named before the walk, and isn't planned. An apply of one step records no
-applied commit, so its component stays merged and not applied.
+Any component `components.json` lists as enabled is taken, deployed or not; one listed
+`enabled: false` that isn't registered has no steps and is refused. Its steps come from the
+platform's whole graph, cut to them (`Graph.part`): a step of another component counts as done,
+so each of its steps reads what the others have published, and one whose input isn't published
+stops as in any run. A component it reads from whose applied commit isn't `main`'s is named
+before the walk, and isn't planned. An apply of one step records no applied commit, so its
+component stays merged and not applied.
 
 Once an apply has walked, each of the component's outputs whose value or status changed leaves
 the components that read it behind. The apply ends naming them. Those nothing else shows as
@@ -20,11 +22,12 @@ Versions. A plan of one component is never the Completion Check. Both cover ever
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
-from . import applied, running
+from . import running
 from .instance import Instance
+from .listing import Repository
 from .manifest import Manifest
 from .outcome import USAGE, Stop
 from .shared import Shared
@@ -50,46 +53,30 @@ def component_of(step: str) -> str:
     return parts[1]
 
 
-def check_named(
-    key: str,
-    release: Manifest,
-    copies: Mapping[str, Path],
-    found: dict,
-    step: str | None = None,
-) -> None:
-    """Refuse a key `components.json` doesn't list, and one the Component Outputs don't record,
-    which a whole apply deploys first; each names the keys `--component` takes. ``release`` is
-    the release narrowed to the components the list holds.
+def check_named(key: str, repositories: Sequence[Repository], step: str | None = None) -> None:
+    """Refuse a key `components.json` doesn't list, naming the keys `--component` takes.
+    ``repositories`` hold the components the list names.
 
     With ``step``, the key is the step's component: one the list doesn't hold makes the name no
     step's, as `plan --step` says.
     """
-    listed = [
-        item.key
-        for repository in release.order
-        if repository.key in copies
-        for item in repository.components
-    ]
-    deployed = applied.registered(found)
-    takes = [name for name in listed if name in deployed]
-    if key in takes:
+    listed = [item.key for repository in repositories for item in repository.components]
+    if key in listed:
         return
-    if step is not None and key not in listed:
-        raise no_step(step)
-    why = (
-        f"{key} isn't deployed yet: `dp-instance apply` deploys it"
-        if key in listed
-        else f"No component is named {key}"
-    )
     if step is not None:
-        raise Stop("failed", f"{why}. Nothing has changed.", reason=USAGE, components=takes)
-    keys = f"--component takes {said(takes)}" if takes else "No component is deployed yet"
-    raise Stop("failed", f"{why}. {keys}. Nothing has changed.", reason=USAGE, components=takes)
+        raise no_step(step)
+    raise Stop(
+        "failed",
+        f"No component is named {key}. --component takes {said(listed)}. Nothing has changed.",
+        reason=USAGE,
+        components=listed,
+    )
 
 
 def refuse_other_version(
     instance: Instance,
     manifest: Manifest,
+    repositories: Sequence[Repository],
     found: dict,
     copies: Mapping[str, Path],
     mains: Mapping[str, str],
@@ -103,8 +90,8 @@ def refuse_other_version(
     release leaves at the Platform Version before it. Nor does a component no walk has applied,
     as at a first deployment.
     """
-    versions = running.applied_versions(instance, manifest, found, copies, mains)
-    order = [component.key for repository in manifest.order for component in repository.components]
+    versions = running.applied_versions(instance, found, copies, mains)
+    order = [item.key for repository in repositories for item in repository.components]
     other: dict[str, list[str]] = {}
     unread = []
     for key in sorted(versions, key=order.index):

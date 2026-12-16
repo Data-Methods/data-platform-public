@@ -12,21 +12,17 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import gitops
+from . import gitops, listing
 from .components import Cli, Log
-from .instance import Instance, check_aggregate
-from .manifest import Manifest
+from .instance import INFRASTRUCTURE, Instance, check_aggregate
+from .listing import Repository
 from .outcome import Stop, failed
 
 
-def read(instance: Instance, manifest: Manifest, folder: Path, log: Log | None = None) -> dict:
-    """The instance's Component Outputs, read from ``folder`` by the first repository's
-    component, which every other depends on.
-    """
-    first = next((item for item in manifest.order if item.key in instance.components), None)
-    if first is None:
-        raise failed("The release names none of the instance's repositories.")
-    command = first.owner.command
+def read(instance: Instance, folder: Path, log: Log | None = None) -> dict:
+    """The instance's Component Outputs, read from ``folder``, the Client Infrastructure
+    Repository's, by its owner, which every instance has."""
+    command = listing.read(INFRASTRUCTURE, folder).owner.command
     found = Cli(command, folder, log or Log(None)).document("outputs", "aggregate")
     check_aggregate(found, command)
     key = (found.get("platform") or {}).get("key")
@@ -52,16 +48,13 @@ class Outputs:
         return self.found
 
 
-def attempt(
-    instance: Instance, manifest: Manifest, copies: Mapping[str, Path], log: Log | None = None
-) -> Outputs:
-    """The Component Outputs, read once from the first repository's copy; never a stop, so a
-    command can name what the platform runs before it checks anything."""
-    first = next((item for item in manifest.order if item.key in copies), None)
-    if first is None:
-        return Outputs(stop=failed("The release names none of the instance's repositories."))
+def attempt(instance: Instance, copies: Mapping[str, Path], log: Log | None = None) -> Outputs:
+    """The Component Outputs, read once from the Client Infrastructure Repository's copy; never a
+    stop, so a command can name what the platform runs before it checks anything."""
+    if INFRASTRUCTURE not in copies:
+        return Outputs(stop=failed("The map holds no Client Infrastructure Repository."))
     try:
-        return Outputs(read(instance, manifest, copies[first.key], log))
+        return Outputs(read(instance, copies[INFRASTRUCTURE], log))
     except Stop as stop:
         return Outputs(stop=stop)
 
@@ -94,11 +87,13 @@ def published(found: dict) -> set[str]:
     return names
 
 
-def unlisted(found: dict, release: Manifest, listed: Collection[str]) -> list[str]:
-    """Each component the release names that the Component Outputs record and ``listed`` leaves
-    out. A retired component isn't one, since no release names it.
+def unlisted(
+    found: dict, repositories: Collection[Repository], listed: Collection[str]
+) -> list[str]:
+    """Each component the mapped repositories hold that the Component Outputs record and ``listed``
+    leaves out. A retired component isn't one, since no repository holds it.
     """
-    named = {component.key for repository in release.order for component in repository.components}
+    named = {item.key for repository in repositories for item in repository.components}
     return sorted((registered(found) & named) - set(listed))
 
 
@@ -114,13 +109,16 @@ def registered(found: dict) -> set[str]:
     }
 
 
-def unlisted_notes(found: dict, release: Manifest, listed: Collection[str]) -> list[str]:
-    """A note for each deployed component `config/infrastructure/components.json` leaves out,
-    which no walk plans, applies or migrates."""
-    return [
-        f"{key} is deployed but components.json doesn't list it; nothing manages it."
-        for key in unlisted(found, release, listed)
-    ]
+def refuse_unlisted(
+    found: dict, repositories: Collection[Repository], listed: Collection[str]
+) -> None:
+    """Refuse a deployed component `config/infrastructure/components.json` leaves out, which
+    must be listed enabled or not, so that no walk leaves it unmanaged."""
+    for key in unlisted(found, repositories, listed):
+        raise failed(
+            f"{key} is deployed but components.json doesn't list it. List it with "
+            '"enabled": false to destroy it, or true to keep it.'
+        )
 
 
 def problems(found: dict, included: set[str]) -> list[str]:
@@ -171,6 +169,43 @@ def unread(what: str, found: list[str]) -> Stop:
     )
 
 
+def managed(found: dict) -> dict[str, str]:
+    """Each Managed Repository the Component Outputs register, by its address, mapped to the
+    component that maintains it."""
+    addresses = {}
+    for item in found.get("components") or []:
+        if not isinstance(item, dict):
+            continue
+        key = ((item.get("registration") or {}).get("component") or {}).get("key")
+        for repository in item.get("managed_repositories") or []:
+            address = repository.get("url") if isinstance(repository, dict) else None
+            if isinstance(key, str) and isinstance(address, str):
+                addresses[address] = key
+    return addresses
+
+
+def maintained(address: str, found: dict) -> str | None:
+    """The component that maintains the Managed Repository at ``address``, or None when none
+    does."""
+    return next(
+        (key for url, key in managed(found).items() if gitops.same_repository(address, url)), None
+    )
+
+
+def separate(found: dict) -> None:
+    """Stop when a component's registered repository is a Managed Repository, which must be a
+    repository of its own."""
+    for item in found.get("components") or []:
+        registration = (item.get("registration") or {}) if isinstance(item, dict) else {}
+        address = registration.get("repository")
+        owner = maintained(address, found) if isinstance(address, str) else None
+        if owner is not None:
+            raise failed(
+                f"{address} is registered as a component's repository, and it is the Managed "
+                f"Repository {owner} maintains, a repository of its own; nothing has changed."
+            )
+
+
 def checked(outputs: Outputs, included: set[str]) -> tuple[dict, dict[str, str | None]]:
     """The Component Outputs, read whole for the components ``included``, and each component's
     applied commit; anything that can't be read stops the command.
@@ -179,6 +214,7 @@ def checked(outputs: Outputs, included: set[str]) -> tuple[dict, dict[str, str |
     whole = problems(found, included)
     if whole:
         raise unread("The instance's Component Outputs can't be read whole", whole)
+    separate(found)
     commits, missing = applied_commits(found)
     if missing:
         raise unread("What the platform last applied can't be read", missing)

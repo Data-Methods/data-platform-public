@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from . import clock
+from . import clock, installed
 from .blobs import BlobError
 from .outcome import NO_CHANGES, Result, Stop, failed
 from .record import now
@@ -50,7 +50,11 @@ LOST = (
     "LeaseLost",
     "BlobNotFound",
 )
-EMPTY = (json.dumps({"schema_version": SCHEMA_VERSION}) + "\n").encode()
+
+
+def _empty() -> bytes:
+    """The lock blob while no command names itself on it."""
+    return (json.dumps(installed.stamped({"schema_version": SCHEMA_VERSION})) + "\n").encode()
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,10 @@ class Holder:
         named itself yet."""
         try:
             data = json.loads(body)
+        except ValueError:
+            return None
+        installed.refuse_newer(data, LOCK)
+        try:
             return cls(
                 data["command"],
                 data.get("run"),
@@ -84,7 +92,7 @@ class Holder:
                 data["since"],
                 data.get("platform"),
             )
-        except (ValueError, KeyError, TypeError):
+        except (KeyError, TypeError):
             return None
 
 
@@ -170,7 +178,7 @@ class RunLock:
                 if error.code != "BlobNotFound" or attempt:
                     raise self.shared.unavailable(error, "take the run lock in") from None
             try:
-                container.put(LOCK, EMPTY, "application/json", new=True)
+                container.put(LOCK, _empty(), "application/json", new=True)
             except BlobError as error:
                 if error.code != "BlobAlreadyExists":
                     raise self.shared.unavailable(error, "create the run lock in") from None
@@ -185,7 +193,11 @@ class RunLock:
     def _write(self) -> None:
         """Name the holder on the lock blob, under the lease."""
         body = (
-            json.dumps({"schema_version": SCHEMA_VERSION, **asdict(self.holder)}, indent=2) + "\n"
+            json.dumps(
+                installed.stamped({"schema_version": SCHEMA_VERSION, **asdict(self.holder)}),
+                indent=2,
+            )
+            + "\n"
         ).encode()
         try:
             self.shared.container.put(LOCK, body, "application/json", lease=self.lease)
@@ -255,7 +267,7 @@ class RunLock:
             lost = self._lost
         if lost is None:
             try:
-                self.shared.container.put(LOCK, EMPTY, "application/json", lease=self.lease)
+                self.shared.container.put(LOCK, _empty(), "application/json", lease=self.lease)
                 self.shared.container.lease(LOCK, "release", lease=self.lease)
             except (BlobError, Stop):
                 pass

@@ -3,7 +3,8 @@
 It plans `main` as GitHub holds it; with `--to` or `--source` the target `prepare` builds, built
 here (`preparing`) and pushed nowhere; with `--branch` that branch in each repository that has it,
 every other repository at `main`. It reads branches from GitHub, never from a checkout, and works
-in its own copies in `.dp-instance/plan/`, each fetched once before any step runs.
+in a set of copies in `.dp-instance/plan/` that it holds alone while it runs, each fetched once
+before any step runs: a plan takes no run lock, so two plans of one instance may run at once.
 
 The screen shows the plan's report, as the apply's question shows it, without the question
 (`Planning.report`), then any step in error. `plan.json` keeps the report. Only `--update-prs`
@@ -22,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import (
+    active,
     applied,
     branches,
     github,
@@ -30,16 +32,15 @@ from . import (
     one_component,
     places,
     running,
-    runs,
     targets,
     template_sources,
 )
+from .active import Held, Standing
 from .components import Log
 from .description import comment as plan_comment
-from .instance import SourceRecord
-from .manifest import Manifest, version_key
+from .manifest import Manifest
 from .outcome import ERROR, Result, Stop, failed
-from .preparing import Preparing, build, carried
+from .preparing import Preparing, branch_refs, build
 from .record import Record, now, runs_folder
 from .session import Session
 from .walk.planning import Ending, Planning, end, planned_ending
@@ -78,9 +79,9 @@ def no_branch(branch: str, command: str) -> Stop:
     )
 
 
-def fetched(session: Session) -> tuple[dict[str, str], dict[str, Path]]:
-    """Each repository's `main`, fetched once into its plan copy, and the copy."""
-    return places.mains(session.instance, places.PLAN)
+def fetched(session: Session, kind: str) -> tuple[dict[str, str], dict[str, Path]]:
+    """Each repository's `main`, fetched once into the plan's copy of it, and the copy."""
+    return session.mains(kind)
 
 
 def on_branch(
@@ -126,33 +127,22 @@ def target_of(
     session: Session,
     to: str | None,
     named: Mapping[str, str] | None,
-    recorded: Mapping[str, SourceRecord],
-) -> tuple[Manifest, str]:
-    """The target `--to` or `--source` names, as `prepare` reads it, with the templates it
-    doesn't name carried at their commits."""
+    copies: Mapping[str, Path],
+) -> tuple[Manifest, dict[str, Held], Standing]:
+    """The target `--to` or `--source` names, as `prepare` reads it, with the records `main` holds
+    and where they stand."""
     releases = session.releases
-    on = targets.on_main(releases, recorded, session.stored)
+    held = active.on_main(copies)
+    standing = active.standing(held.values(), releases)
     aimed = targets.target(releases, to) if to is not None else None
-    if on is not None:
-        start = on.platform_version
-    elif aimed is not None and any(
-        aimed[0].sources.get(key) == item.commit for key, item in recorded.items()
-    ):
-        if any(key not in aimed[0].sources for key in recorded):
-            raise targets.part_merged(recorded)
-        versions = [item.platform_version for item in recorded.values() if item.platform_version]
-        if not versions:
-            raise targets.part_merged(recorded)
-        start = min(versions, key=version_key)
-    else:
-        raise targets.part_merged(recorded)
+    start = targets.start(standing, aimed, held)
     if named:
-        assert on is not None
-        aimed = template_sources.on_sources(session.instance, on, recorded, named)
+        on = active.manifest(held, start)
+        aimed = template_sources.on_sources(session.instance, on, places.records(copies), named)
     assert aimed is not None
-    target, channel = aimed
+    target = aimed
     targets.check_next_stop(start, releases, target)
-    return (carried(target, on, recorded, session) if on is not None else target), channel
+    return target, held, standing
 
 
 # The pull requests a plan writes on ----------------------------------------------------------
@@ -177,11 +167,12 @@ def built_pulls(
     built: Mapping[str, str],
     option: str,
     named: Collection[str] | None,
-) -> list[dict]:
+) -> tuple[list[dict], dict[str, str]]:
     """The open pull request of the target's branch in each repository it builds, each holding
-    the files built; a repository it doesn't build has none. A source's branches are those of the
-    templates ``named`` alone."""
-    root, failing, found = session.instance.root, [], []
+    the files built, and the pushed head of each that holds them with a person's configuration
+    commits on top, which the plan reads in place of the build; a repository it doesn't build
+    has none. A source's branches are those of the templates ``named`` alone."""
+    root, failing, found, foreign, kept = session.instance.root, [], [], [], {}
     for key, copy in building.copies.items():
         if named is not None and key not in named:
             continue
@@ -199,12 +190,33 @@ def built_pulls(
             failing.append(f"{key} holds other files")
             continue
         if gitops.tree(copy, pushed) != gitops.tree(copy, built[key]):
-            failing.append(f"{key} holds other files")
-            continue
+            values, others = branches.split_foreign(copy, building.base[key], pushed)
+            if others:
+                foreign.extend(branches.foreign_said(copy, key, others))
+                continue
+            if (
+                not values
+                or gitops.cherry_pick(copy, values) is not None
+                or gitops.tree(copy, gitops.head(copy)) != gitops.tree(copy, pushed)
+            ):
+                failing.append(f"{key} holds other files")
+                continue
+            places.checkout(copy, pushed, branch)
+            kept[key] = pushed
         found.append({**held[0], "repository": key})
+    if foreign:
+        listed = "\n".join(foreign)
+        raise Stop(
+            "failed",
+            f"GitHub's {', '.join(building.branches)} holds commits dp-instance didn't write:\n"
+            f"{listed}\n\nA person commits only values under config/ to a platform- branch. Move "
+            "the listed commits to a branch of your own and remove them from the platform- branch, "
+            f"then run `dp-instance prepare {option} --open-prs`. Nothing written.",
+            reason="foreign-commit",
+        )
     if failing:
         raise _not_as_planned(failing, f"Run `dp-instance prepare {option} --open-prs`")
-    return found
+    return found, kept
 
 
 def branch_pulls(session: Session, planned: Subject) -> list[dict]:
@@ -298,6 +310,30 @@ def plan(
     update_prs: bool = False,
     component: str | None = None,
 ) -> Result:
+    with places.plan_copies(session.instance) as kind:
+        return _plan(
+            session,
+            kind,
+            step,
+            to=to,
+            sources=sources,
+            branch=branch,
+            update_prs=update_prs,
+            component=component,
+        )
+
+
+def _plan(
+    session: Session,
+    kind: str,
+    step: str | None,
+    *,
+    to: str | None,
+    sources: Mapping[str, str] | None,
+    branch: str | None,
+    update_prs: bool,
+    component: str | None,
+) -> Result:
     instance, screen = session.instance, session.screen
     if sources:
         option = " ".join(f"--source {template}={ref}" for template, ref in sources.items())
@@ -308,26 +344,22 @@ def plan(
     else:
         option = ""
     command = " ".join(item for item in (COMMAND, option) if item)
-    if dropped := runs.drop_earlier_prepared(instance):
-        screen.note(dropped)
     if option:
         github.check_signed_in(
             instance.root, [mapped.remote for mapped in instance.components.values()]
         )
     with screen.busy("Fetching each repository"):
-        mains, copies = fetched(session)
-    recorded = places.records(copies)
+        mains, copies = fetched(session, kind)
     target = None
     if to is not None or sources:
         with screen.busy("Reading the target"):
-            target, channel = target_of(session, to, sources, recorded)
+            target, held, standing = target_of(session, to, sources, copies)
     planned = on_branch(mains, copies, branch, command)
-    manifest = (
-        target
-        if target is not None
-        else targets.manifest_of(session.releases, places.records(planned.copies), session.stored)
-    )
-    targets.refuse_below(manifest)
+    if target is not None:
+        manifest = target
+    else:
+        manifest, on = targets.on_main(active.on_main(planned.copies), session.releases)
+        targets.refuse_older(session.releases, on)
     what = (
         f"the step {step} alone"
         if step
@@ -349,25 +381,26 @@ def plan(
     pulls: list[dict] = []
     notes: list[str] = []
     if target is not None:
-        building = build(session, record, target, channel, copies, mains, recorded)
+        building = build(
+            session, record, target, copies, mains, held, standing, refs=branch_refs(sources)
+        )
         built = building.built()
-        commits = {**mains, **built}
-        planned = Subject(targets.title(target), None, commits, copies, mains, tuple(built))
+        kept: dict[str, str] = {}
         if update_prs:
-            pulls = built_pulls(session, building, built, option, sources)
+            pulls, kept = built_pulls(session, building, built, option, sources)
+        commits = {**mains, **built, **kept}
+        planned = Subject(targets.title(target), None, commits, copies, mains, tuple(built))
     else:
         notes = behind_notes(session, planned) if branch is not None else []
         if update_prs:
             pulls = branch_pulls(session, planned)
     with screen.busy("Reading the Component Outputs"):
-        outputs = applied.attempt(instance, manifest, planned.copies, Log(record.log_path))
-    merged = running.merged(instance, manifest, outputs, planned.copies, planned.mains)
+        outputs = applied.attempt(instance, planned.copies, Log(record.log_path))
+    merged = running.merged(instance, outputs, planned.copies, planned.mains)
     record.data["planned"] = planned.describe()
     record.save()
     planning = Planning(session, record, manifest, planned.copies, outputs=outputs)
-    runs_now = running.said(
-        instance, session.releases, manifest, outputs, planned.copies, session.stored
-    )
+    runs_now = running.said(instance, session.releases, outputs, planned.copies)
     doing = f"Planning {planned.said}"
     screen.header(
         instance.key,
@@ -391,7 +424,6 @@ def plan(
         screen.section(
             "In place of main:",
             branches.view(
-                manifest,
                 planned.copies,
                 planned.commits,
                 mains,
@@ -410,8 +442,9 @@ def plan(
     else:
         at: dict[str, str | None] = {}
         if component is not None:
-            aggregate, at = applied.checked(outputs, set(planning.listed))
-            one_component.check_named(component, planning.manifest, planning.copies, aggregate)
+            one_component.check_named(component, planning.repositories)
+            _, at = applied.checked(outputs, set(planning.listed))
+            planning.refuse_off(component)
         graph = planning.graph(planning.declarations())
         if component is not None:
             screen.note(

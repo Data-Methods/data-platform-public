@@ -1,22 +1,28 @@
 """Whose a template's source on `main` is, and whose source branch is open.
 
-A source is a template commit no published release holds, which `prepare --source` merged into
-the template's Component Repository. Whoever merged its record last owns it: another person's is
-replaced or put back only once asked.
+A source is a template commit with no Template Version, which `prepare --source` merged into the
+template's Component Repository. Whoever merged its record last owns it: another person's is
+replaced or put back only once asked. The branch it was named by travels in its pull request's
+squash title, and the release commit it replaced is the newest earlier record with a Template
+Version, both read from `main`'s history of the record.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import branches, github, gitops
-from .instance import SourceRecord
-from .manifest import Manifest, Releases
+from . import active, branches, github, gitops
+from .active import Held
+from .instance import SOURCE_RECORD
 from .outcome import Stop
 from .session import Session
-from .shared import Stored
+
+# A source pull request's squash title, `Template source: <template> at <short commit>`, with
+# `, from <ref>` when a branch named it, and GitHub's ` (#<number>)` after it.
+TITLE = re.compile(r"Template source: \S+ at [0-9a-f]{7}(?:, from (?P<ref>\S+?))?(?: \(#\d+\))?")
 
 
 @dataclass(frozen=True)
@@ -40,16 +46,14 @@ def _mine(session: Session, copy: Path, url: str, author: github.Author) -> bool
 
 def on_main(
     session: Session,
-    releases: Releases,
-    recorded: Mapping[str, SourceRecord],
+    held: Mapping[str, Held],
     copies: Mapping[str, Path],
     urls: Mapping[str, str],
 ) -> list[Source]:
-    """Each template whose recorded commit no published release holds, with who last merged its
-    template source record on `main`."""
+    """Each template at a source on `main`, with who last merged its template source record."""
     found = []
-    for template, item in sorted(recorded.items()):
-        if releases.released(template, item.commit):
+    for template, item in sorted(held.items()):
+        if item.version is not None:
             continue
         copy, url = copies[template], urls[template]
         author = github.last_author(copy, url)
@@ -122,23 +126,44 @@ def ask_replace(
             raise Stop("failed", "Nothing has changed.", reason="declined")
 
 
-def status_lines(sources: list[Source], stored: list[Stored], base: Manifest | None) -> list[dict]:
-    """Each source as `status` lists it: its template, commit, the ref a stored manifest names it
-    by, who merged it, and the commit of the release `main` is built on, ``base``, None when it
-    names none."""
-    refs = {
-        (template, entry.manifest.sources[template]): ref
-        for entry in stored
-        for template, ref in entry.refs.items()
-        if template in entry.manifest.sources
-    }
+def _history(copy: Path) -> list[tuple[str, str]]:
+    """Each commit of the copy's `main` that changed its template source record, newest first,
+    with its subject."""
+    found = gitops.git(
+        "log", "--format=%H %s", "--", SOURCE_RECORD.as_posix(), cwd=copy, check=False
+    )
     return [
-        {
-            "template": source.template,
-            "commit": source.commit,
-            "ref": refs.get((source.template, source.commit)),
-            "by": source.by,
-            "release_commit": base.sources.get(source.template) if base is not None else None,
-        }
-        for source in sources
+        (line[:40], line[41:])
+        for line in found.stdout.splitlines()
+        if gitops.COMMIT.fullmatch(line[:40])
     ]
+
+
+def status_lines(sources: list[Source], copies: Mapping[str, Path]) -> list[dict]:
+    """Each source as `status` lists it: its template, commit, the ref it was named by, who merged
+    it, and the release commit and Template Version it replaced; None for what `main` doesn't
+    say. Nothing is fetched."""
+    lines = []
+    for source in sources:
+        history = _history(copies[source.template])
+        named = TITLE.fullmatch(history[0][1]) if history else None
+        release = next(
+            (
+                found
+                for commit, _ in history[1:]
+                if (found := active.at(copies[source.template], commit)) is not None
+                and found.version is not None
+            ),
+            None,
+        )
+        lines.append(
+            {
+                "template": source.template,
+                "commit": source.commit,
+                "ref": named.group("ref") if named else None,
+                "by": source.by,
+                "release_commit": release.commit if release is not None else None,
+                "release_version": release.version if release is not None else None,
+            }
+        )
+    return lines

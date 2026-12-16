@@ -2,12 +2,10 @@
 
 It states facts and suggests nothing: what the platform runs, what is under way, such as who holds
 the run lock and dp-instance's open pull requests, what an apply left, the components an apply of
-one component left behind, each template source `main` runs, what earlier dp-instance versions
-left, the releases to move to, the last run when it didn't complete, then each repository with its
-template's version and its components. It reads each repository's `main` from GitHub into
-dp-instance's own copies, never your checkouts, holding the run lock briefly so no other command
-uses them meanwhile; while another command holds the lock, it reads only the shared state, and
-says what the platform ran as that command started. The only commands it starts are the GitHub
+one component left behind, each template source `main` runs, the releases to move to, the last
+run when it didn't complete, then each repository with its template's version and its components.
+It reads each repository's `main` from GitHub into copies of its own, never your checkouts, so it
+takes no run lock and reads beside any other command. The only commands it starts are the GitHub
 CLI's reads, the Azure CLI's token and read-only component commands: the first repository's
 `outputs aggregate` and each component's `repo adoption`. It reads no declaration. It asks
 nothing, and waits for no run lock.
@@ -16,27 +14,30 @@ nothing, and waits for no run lock.
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 
 from rich.text import Text
 
 from . import (
+    active,
     adoption,
     applied,
     branches,
     gitops,
     installed,
+    listing,
     lock,
     places,
     record,
     running,
-    runs,
     sources,
     targets,
 )
-from .instance import COMPONENTS, INFRASTRUCTURE, listed_components, template_version
-from .manifest import Manifest, dp_instance_entry, family, published, sourced, version_key
+from .active import Held
+from .instance import COMPONENTS, INFRASTRUCTURE, listed_components
+from .manifest import candidate_number, dp_instance_entry, family, version_key
 from .outcome import NO_CHANGES, UNREAD, Result, Stop
 from .screen import GAP, Screen, grouped, link
 from .session import Session
@@ -71,75 +72,92 @@ LEFT_OPEN = (
 )
 
 
-def _versions(session: Session, detail: dict, recorded: dict) -> Manifest | None:
-    """Record where the records say the instance stands, the release to upgrade to, the releases
-    published after it, and which of them this dp-instance can't read; the manifest `main` is on.
+def _versions(session: Session, detail: dict, held: dict[str, Held]) -> None:
+    """Record where the records say the instance stands, each record, the release to upgrade to,
+    the releases published after it, and which of them this dp-instance can't read.
 
-    On a candidate, the newest release of its Platform Version is named as the upgrade.
+    On a candidate not yet published, the newest release of its Platform Version is named as the
+    upgrade.
     """
     releases = session.releases
-    manifest = targets.on_main(releases, recorded, session.stored) if recorded else None
-    version = manifest.platform_version if manifest is not None else None
-    stable = manifest is not None and published(manifest.origin)
-    detail["current"] = targets.title(manifest) if manifest is not None else None
+    standing = active.standing(held.values(), releases)
+    detail["standing"] = asdict(standing)
+    detail["templates"] = {
+        key: {
+            "repo": item.repo,
+            "commit": item.commit,
+            "version": item.version,
+            "platform_version": item.platform_version,
+        }
+        for key, item in held.items()
+    }
+    detail["current"] = targets.named(standing) if standing.at is not None else None
+    if standing.at is None or standing.going is not None:
+        detail["platform_version"], detail["upgrade_available"] = None, None
+        detail["unread"], detail["releases"] = [], []
+    if standing.at is None:
+        raise targets.unnamed(held)
+    if standing.going is not None:
+        # An upgrade merged in part: the header names both, and no other release is offered.
+        return
+    version = standing.published_as or standing.at
+    stable = candidate_number(version) is None
     detail["platform_version"] = version if stable else None
-    release = None
-    if version is not None and stable:
+    if stable:
         release = targets.next_release(releases, version)
-    elif version is not None:
-        detail["candidate_of"] = version
-        detail["candidate"] = targets.candidate_number(manifest) if manifest else None
+    else:
         release = releases.latest_of(family(version))
     detail["upgrade_available"] = release
     reads = {
         item: releases.unread(item) is None
         for item in releases.published()
-        if item in (detail["platform_version"], release)
-        or (version is not None and version_key(item) > version_key(version))
+        if item in (detail["platform_version"], release) or version_key(item) > version_key(version)
     }
     detail["unread"] = [item for item, read in reads.items() if not read]
     detail["releases"] = [
         {"version": item, "reads": read}
         for item, read in reads.items()
-        if version is not None and version_key(item) > version_key(version)
+        if version_key(item) > version_key(version)
     ]
-    return manifest
 
 
-def _own_version(session: Session, detail: dict, manifest: Manifest | None) -> None:
-    """This dp-instance's version, the newest published, and the one the release `main` is on
-    names, which `self update --to` installs."""
+def _own_version(session: Session, detail: dict) -> None:
+    """This dp-instance's version, the newest published, and the one the published release `main`
+    is on names, which `self update --to` installs."""
+    releases = session.releases
     try:
-        newest = next(reversed(session.releases.tools()), None)
+        newest = next(reversed(releases.tools()), None)
     except Stop:
         newest = None
-    tool = dp_instance_entry(manifest.text, manifest.origin) if manifest is not None else None
+    version = detail.get("platform_version")
+    tool = None
+    if version is not None:
+        try:
+            tool = dp_instance_entry(releases.text(version), version)
+        except Stop:
+            tool = None
     detail["dp_instance"] = {
         "installed": installed.version(),
         "newest": newest,
         "offered": tool.version if tool is not None else None,
         "minimum": bool(tool and tool.minimum),
-        "platform_version": manifest.platform_version if manifest is not None else None,
+        "platform_version": version,
     }
 
 
 def _runs(
     session: Session,
     detail: dict,
-    recorded: dict,
     copies: dict[str, Path],
     commits: dict[str, str],
 ) -> applied.Outputs:
     """Record what the platform runs, as the header says it, what is merged and not applied and
     what an apply left; the Component Outputs, read once."""
     instance, releases = session.instance, session.releases
-    reads = running.reader(instance, releases, recorded, session.stored) if recorded else None
-    outputs = applied.attempt(instance, reads, copies) if reads is not None else applied.Outputs()
-    detail["platform"] = running.said(instance, releases, reads, outputs, copies, session.stored)
-    detail["merged"] = running.merged(instance, reads, outputs, copies, commits)
-    detail["left_to_apply"] = running.left(
-        instance, reads, outputs, detail["merged"], copies, commits
-    )
+    outputs = applied.attempt(instance, copies) if copies else applied.Outputs()
+    detail["platform"] = running.said(instance, releases, outputs, copies)
+    detail["merged"] = running.merged(instance, outputs, copies, commits)
+    detail["left_to_apply"] = running.left(instance, outputs, detail["merged"], copies, commits)
     return outputs
 
 
@@ -157,74 +175,19 @@ def _branches(session: Session, detail: dict, copies: dict[str, Path]) -> None:
 
 
 def _sources(
-    session: Session,
-    detail: dict,
-    recorded: dict,
-    copies: dict[str, Path],
-    manifest: Manifest | None,
+    session: Session, detail: dict, held: dict[str, Held], copies: dict[str, Path]
 ) -> None:
-    """Record each template source `main` runs, a commit no published release holds and the
-    release or candidate it is built on doesn't name: the ref it was taken from, who merged it and
-    the commit that release has, if any. With that release not stored, each template a stored
-    source `main` is read from names."""
+    """Record each template at a source on `main`: the ref it was taken from, who merged it and
+    the release commit and Template Version it replaced, as `main`'s history says them."""
     detail["sources"] = []
-    releases = session.releases
-    # On a published release, as a client's instance always is, no other manifest is fetched.
-    if manifest is not None and published(manifest.origin):
-        return
-    if not recorded or all(releases.released(key, item.commit) for key, item in recorded.items()):
+    if all(item.version is not None for item in held.values()):
         return
     try:
-        found = targets.resolve(releases, recorded, session.stored)
-        base = found.base if found is not None else None
-        if base is not None:
-            differing = {
-                key: item for key, item in recorded.items() if base.sources.get(key) != item.commit
-            }
-        elif found is not None:
-            named = {
-                template
-                for entry in found.through
-                for template in (*entry.refs, *sourced(entry.manifest.origin))
-            }
-            differing = {key: item for key, item in recorded.items() if key in named}
-        else:
-            differing = recorded
         urls = {key: session.instance.components[key].remote for key in copies}
-        listed = sources.on_main(session, releases, differing, copies, urls)
-        detail["sources"] = sources.status_lines(listed, session.stored(), base)
-        detail["sources_release"] = targets.title(base) if base is not None else None
+        listed = sources.on_main(session, held, copies, urls)
+        detail["sources"] = sources.status_lines(listed, copies)
     except Stop as stop:
         detail["sources_unread"] = stop.message
-
-
-def _earlier_change(session: Session, detail: dict) -> None:
-    """The change dp-instance 8.0.0 recorded, while a pull request of it is open or a Platform
-    Upgrade of it is partly merged, the rest closed, read whoever holds the run lock; None when
-    there is neither, or it can't be read."""
-    detail["earlier_change"] = None
-    try:
-        located = session.located()
-        found = runs.earlier_change(
-            session, (located.earlier_change() if located.ready() else None) or {}
-        )
-    except Stop:
-        return
-    if found is None:
-        return
-    partly = runs.earlier_partly(found)
-    if not found.open and not partly:
-        return
-    detail["earlier_change"] = {
-        "title": found.found.get("title"),
-        "branch": found.key,
-        "stage": runs.PARTLY_MERGED if partly else runs.IN_REVIEW,
-        "pull_requests": [
-            {"url": item["url"], "state": found.states.get(item["url"])}
-            for item in found.found.get("pull_requests") or []
-            if partly or found.states.get(item["url"]) == "open"
-        ],
-    }
 
 
 def _behind(session: Session, detail: dict) -> None:
@@ -239,11 +202,7 @@ def _behind(session: Session, detail: dict) -> None:
 
 
 def _adoption(
-    session: Session,
-    detail: dict,
-    manifest: Manifest | None,
-    copies: dict[str, Path],
-    aggregate: dict | None,
+    session: Session, detail: dict, copies: dict[str, Path], aggregate: dict | None
 ) -> None:
     """Each Managed Repository's Adoption PR still to merge or release, read now from its
     component. The Completion Check passes only once each is merged and released.
@@ -253,9 +212,9 @@ def _adoption(
     detail["adoption_read"], detail["adoption_prs"] = "now", []
     deployed = applied.registered(aggregate) if aggregate is not None else None
     try:
-        if manifest is not None and copies:
+        if copies:
             detail["adoption_prs"] = adoption.outstanding(
-                adoption.read(session.instance, manifest, copies, deployed)
+                adoption.read(session.instance, copies, deployed)
             )
     except Stop as stop:
         detail["adoption_read"], detail["adoption_unread"] = "failed", stop.message
@@ -317,8 +276,10 @@ def _pending(
         result = last.data.get("result") or {}
         detail["stopped_at"] = result.get("stopped_at")
         detail["went_past"] = result.get("went_past") or []
-        # The apply's walk, in order, by which a step's place in it is known.
-        detail["walk"] = list(last.data.get("steps") or {})
+        # Each step's place in the apply's walk; a record written without one names no place.
+        detail["places"] = {
+            entry: item.get("place") or 0 for entry, item in (last.data.get("steps") or {}).items()
+        }
 
 
 def _shared(session: Session, detail: dict) -> lock.Holder | None:
@@ -341,8 +302,6 @@ def _shared(session: Session, detail: dict) -> lock.Holder | None:
             )
             return None
         held = lock.held(found)
-        # A command can lock this shared state, so status takes the lock briefly to read main.
-        detail["lockable"] = True
     except Stop as stop:
         detail["shared_state"] = f"not read: {stop.message}"
         return None
@@ -414,8 +373,7 @@ def _component_states(aggregate: dict | None) -> dict[str, str]:
 def _repositories(
     session: Session,
     detail: dict,
-    manifest: Manifest | None,
-    recorded: dict,
+    held: dict[str, Held],
     copies: dict[str, Path],
     aggregate: dict | None,
 ) -> None:
@@ -430,18 +388,20 @@ def _repositories(
     except Stop:
         # Without a list that can be read, every component is shown.
         kept = None
-    members = {item.key: item.components for item in manifest.order} if manifest is not None else {}
+    try:
+        members = {item.key: item.components for item in listing.of(copies)}
+    except Stop:
+        members = {}
     repositories = []
     for item in session.instance.repositories:
         found: dict = {"repository": item.name, "name": gitops.parse_repository_url(item.remote)[1]}
         template = item.template
-        source = recorded.get(template)
+        source = held.get(template)
         if source is not None:
-            found["template"] = source.repository.rsplit("/", 1)[-1]
-            version = template_version(copies[template])
+            found["template"] = source.repo.rsplit("/", 1)[-1]
             found.update(
-                {"template_version": version}
-                if version
+                {"template_version": source.version}
+                if source.version
                 else {"template_commit": source.commit[:12]}
             )
         components = {
@@ -455,41 +415,30 @@ def _repositories(
     detail["repositories"] = repositories
 
 
-def _instance(session: Session, detail: dict, unread: str | None) -> None:
+def _instance(session: Session, detail: dict, run: str) -> None:
     """Read the versions, the repositories and the branches under way from `main` on GitHub,
-    in dp-instance's own copies, and what the platform runs.
-
-    While another command holds the run lock, only the shared state is read, and ``unread`` says
-    why the rest isn't.
-    """
-    instance = session.instance
+    in copies of this run's own, and what the platform runs."""
     commits: dict[str, str] = {}
     copies: dict[str, Path] = {}
-    recorded: dict = {}
-    manifest = None
+    held: dict[str, Held] = {}
     try:
-        if unread is not None:
-            raise Stop("failed", unread.removeprefix("not read: "))
-        commits, copies = places.mains(instance)
-        recorded = places.records(copies)
-        manifest = _versions(session, detail, recorded)
-        if manifest is None:
-            raise targets.part_merged(recorded)
+        commits, copies = session.mains(places.SOURCE, run)
+        held = active.on_main(copies)
+        _versions(session, detail, held)
     except Stop as stop:
         # A release this dp-instance can't read is shown by the stop, which names the one that can.
         said = stop.message if stop.detail.get("reason") == UNREAD else f"unknown: {stop.message}"
-        detail["release_unknown"] = unread or said
-    _own_version(session, detail, manifest)
-    outputs = _runs(session, detail, recorded, copies, commits)
+        detail["release_unknown"] = said
+    _own_version(session, detail)
+    outputs = _runs(session, detail, copies, commits)
     aggregate, why = outputs.found, outputs.stop.message if outputs.stop is not None else None
-    _repositories(session, detail, manifest, recorded, copies, aggregate)
+    _repositories(session, detail, held, copies, aggregate)
     _listed_differences(session, detail, copies)
     _branches(session, detail, copies)
-    _sources(session, detail, recorded, copies, manifest)
-    _earlier_change(session, detail)
-    _pending(session, detail, aggregate, why or unread, commits)
+    _sources(session, detail, held, copies)
+    _pending(session, detail, aggregate, why, commits)
     _behind(session, detail)
-    _adoption(session, detail, manifest, copies, aggregate)
+    _adoption(session, detail, copies, aggregate)
 
 
 # The screen prints only facts its JSON result carries, and of those only what isn't ordinary.
@@ -512,7 +461,7 @@ def _show_held(screen: Screen, detail: dict) -> None:
 
 def _show_changes(screen: Screen, detail: dict) -> None:
     """What is merged and not applied, dp-instance's open pull requests, each template source
-    `main` runs, then what earlier dp-instance versions left."""
+    `main` runs."""
     merged = detail["merged"].lines()
     screen.section(running.MERGED, merged)
     screen.blank()
@@ -531,55 +480,34 @@ def _show_changes(screen: Screen, detail: dict) -> None:
         screen.labelled("Sources:", f"not read: {detail['sources_unread']}")
     screen.section(
         "Sources:",
-        [Text(_source_said(item, detail.get("sources_release"))) for item in detail["sources"]],
+        [Text(_source_said(item)) for item in detail["sources"]],
     )
-    earlier = detail["earlier_change"]
-    if earlier is not None:
-        partly = earlier["stage"] == runs.PARTLY_MERGED
-        screen.section(
-            f"Opened by dp-instance 8.0.0, {earlier['title'] or earlier['branch']} "
-            f"({earlier['stage']}):",
-            [
-                *(
-                    Text.assemble("- ", link(item["url"], item["url"]), f" ({item['state']})")
-                    for item in earlier["pull_requests"]
-                ),
-                Text(
-                    "Reopen and merge each closed one before `prepare` or `apply`."
-                    if partly
-                    else "Merge or close them before `prepare` or `apply`."
-                ),
-            ],
-        )
     unread = detail.get("branches_unread")
-    none = not detail["branches"] and not earlier and not merged
+    none = not detail["branches"] and not merged
     none = none and not detail["left_to_apply"] and not detail["behind"]
     # What is merged and not applied is known only once the Component Outputs are read.
     if none and not unread and detail["pending"] is not None:
         screen.note(NO_CHANGE)
 
 
-def _source_said(item: dict, release_named: str | None) -> str:
-    """A source's line: its template, commit, ref, who merged it and the commit of the release it
-    is built on, ``release_named``, None when that isn't stored."""
+def _source_said(item: dict) -> str:
+    """A source's line: its template, commit, ref, who merged it and the release commit it
+    replaced."""
     ref = f", from {item['ref']}" if item["ref"] else ""
+    said = f"{item['template']} at {item['commit'][:7]}{ref}, by {item['by']}"
     if item["release_commit"]:
-        release = f"the release has {item['release_commit']}"
-    elif release_named is not None:
-        release = "the release doesn't name it"
-    else:
-        release = "the release it is built on isn't stored"
-    return f"{item['template']}  {item['commit']}{ref}, by {item['by']}; {release}"
+        said += f"; the release has {item['release_commit'][:7]} ({item['release_version']})"
+    return said
 
 
 def _show_left(screen: Screen, detail: dict) -> None:
     """How the last apply from `main` stopped partway and what it left, where this workstation's
     last apply stopped and went past while a component is pending, and each Adoption PR still to
     merge or release."""
-    walk = detail.get("walk") or []
+    places = detail.get("places") or {}
 
     def named(step: str) -> str:
-        return step_name(walk.index(step) + 1 if step in walk else 0, step)
+        return step_name(places.get(step, 0), step)
 
     screen.blank()
     if detail.get("pending_unread"):
@@ -608,6 +536,9 @@ def _show_releases(screen: Screen, detail: dict) -> None:
     screen.blank()
     if detail.get("release_unknown"):
         screen.labelled("Release:", detail["release_unknown"])
+    elif detail.get("current") and detail["current"] != detail["platform"]:
+        # Where `main`'s records stand, when the platform runs something else.
+        screen.labelled("On main:", detail["current"])
     upgrade = detail.get("upgrade_available")
     if upgrade:
         screen.labelled("Upgrade available:", upgrade)
@@ -684,22 +615,14 @@ def status(session: Session) -> Result:
     holder = _shared(session, detail)
     last = _last_run(session, detail, holder)
     screen.reading("Reading the instance's repositories")
-    lockable = detail.pop("lockable", False)
-    if holder is not None:
-        _instance(session, detail, f"not read while {holder.describe()}")
-        # What the holder's header said as it started, in place of what can't be read.
-        if holder.platform:
-            detail["platform"] = holder.platform
-    elif not lockable:
-        # With no shared state yet, no command can hold the lock, so nothing else uses main's
-        # copies meanwhile; status doesn't create the shared state.
-        _instance(session, detail, None)
-    else:
-        try:
-            with session.locked("status", waits=False):
-                _instance(session, detail, None)
-        except Stop as stop:
-            _instance(session, detail, f"not read: {stop.message}")
+    # Read in copies of this status's own, which no other command uses, so it takes no run lock.
+    run = f"status-{uuid.uuid4().hex[:12]}"
+    try:
+        _instance(session, detail, run)
+    finally:
+        places.remove_own(
+            session.instance.own(places.SOURCE, f"{run}/{key}") for key in instance.components
+        )
     own = detail["dp_instance"]["installed"] or "a local copy, not a published version"
     screen.header(instance.key, detail["platform"], f"dp-instance {own}")
     screen.blank()

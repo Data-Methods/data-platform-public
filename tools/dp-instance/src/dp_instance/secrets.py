@@ -21,9 +21,9 @@ from dataclasses import dataclass, replace
 
 from rich.text import Text
 
-from . import declaration, places, prompts, record, targets
+from . import active, declaration, prompts, record, targets
 from .components import NOT_MINE, Call, Cli, Log, built, each, usage
-from .instance import listed_components
+from .instance import walked
 from .outcome import CHANGES, ERROR, NO_CHANGES, Result, Stop, failed, waiting
 from .screen import Screen
 from .session import Session
@@ -50,9 +50,9 @@ def holders(session: Session, operation: str) -> tuple[list[Holder], record.Reco
     record.
     """
     with session.screen.busy("Fetching each repository"):
-        _, copies = places.mains(session.instance)
-    manifest = targets.manifest_of(session.releases, places.records(copies), session.stored)
-    targets.refuse_below(manifest)
+        _, copies = session.mains()
+    manifest, standing = targets.on_main(active.on_main(copies), session.releases)
+    targets.refuse_older(session.releases, standing)
     run = record.Record.new(
         record.runs_folder(session.instance.state),
         "secret",
@@ -66,8 +66,7 @@ def holders(session: Session, operation: str) -> tuple[list[Holder], record.Reco
     session.screen.save_to(log.write)
     found = [
         Holder(repository.key, component.key, Cli(component.command, copies[repository.key], log))
-        for repository in manifest.listed(listed_components(copies)).order
-        if repository.key in copies
+        for repository in walked(copies)
         for component in repository.components
     ]
     return found, run

@@ -8,7 +8,9 @@ While the pass runs, the screen is one live line; each step's `step` event and i
 written in the platform's order. Afterwards `plan`, the initial deployment and the
 apply's question show the same report (`Planning.report`): each step with changes, what its plan
 changes and its plan's file; each deferred deploy step; the steps counted by outcome; then the
-checks that didn't pass, those that block first, each with its count of items and its file. A pull
+checks that didn't pass, those that block first, each with its count of items and its file, and a
+destroy's checks deferred with items not passed as things stand, each with the step it waits
+behind, so the outside work they need is known before the first destroy. A pull
 request's description holds the same lines without the files. Each check that ran writes its file
 in the run's `handoffs/`.
 """
@@ -23,10 +25,11 @@ from pathlib import Path, PureWindowsPath
 
 from rich.text import Text
 
-from .. import applied, components, declaration, handoffs
+from .. import applied, components, declaration, handoffs, listing
 from ..components import Cli, Log, built
-from ..instance import listed_components, listed_release
-from ..manifest import Component, Manifest, Repository
+from ..instance import enabled_components, listed_components, walked
+from ..listing import Component, Repository
+from ..manifest import Manifest
 from ..outcome import (
     CHANGES,
     DEFERRED,
@@ -50,7 +53,10 @@ from ..screen import (
 )
 from ..sequence import Node, order
 from ..session import Session
+from . import destroying
+from .destroying import destroyable
 from .graph import Graph, graph
+from .order import ordered
 from .plan_pass import (
     BLOCKED,
     HELD,
@@ -91,11 +97,18 @@ class Planning:
         self.screen = session.screen
         self.instance = session.instance
         self.record = record
-        # Only the components the instance lists are planned, or those ``only`` names.
-        self.release = manifest
+        self.manifest = manifest
+        # Every component the mapped repositories hold, and those planned: the components the
+        # instance lists, or those ``only`` names.
+        self.held = listing.of(copies)
         self.listed = only if only is not None else listed_components(copies)
-        self.manifest = (
-            manifest.listed(only) if only is not None else listed_release(manifest, copies)
+        # The components every step's command is told are present.
+        self.present = enabled_components(copies)
+        # The components listed `enabled: false`: one still registered is destroyed after every
+        # enabled component's steps, and one that isn't is left out.
+        self.off = self.listed - self.present
+        self.repositories = (
+            listing.narrowed(self.held, only) if only is not None else walked(copies)
         )
         # The outputs the graph takes as published, instead of the Component Outputs, as before
         # the state account holds any; and the Component Outputs, when the command read them.
@@ -107,7 +120,6 @@ class Planning:
         self.saving = saving
         self.log = Log(record.log_path)
         self.screen.save_to(self.log.write)
-        self.repositories = tuple(item for item in self.manifest.order if item.key in copies)
         self.started = time.monotonic()
         self._total = 0
         self._shown = 0
@@ -119,6 +131,8 @@ class Planning:
         # Every component's declaration, once read: finding a step by its name alone reads them
         # before an apply's graph does.
         self._declared: dict[tuple[str, str], declaration.Declaration] | None = None
+        # For a destroy: each step left standing that reads what it destroys, with the outputs.
+        self.readers: dict[str, list[str]] = {}
 
     def relative(self, path: Path) -> str:
         return self.session.relative(path)
@@ -154,7 +168,7 @@ class Planning:
         self._at_step = node.place
 
     def cli(self, repository: str, command: str) -> Cli:
-        return Cli(command, self.copies[repository], self.log)
+        return Cli(command, self.copies[repository], self.log, components=self.present)
 
     # Reading ----------------------------------------------------------------------------
 
@@ -163,16 +177,20 @@ class Planning:
     ) -> dict[tuple[str, str], declaration.Declaration]:
         """Each component's `steps --json`, read in parallel from its repository's copy.
 
-        ``only`` reads a single component's. A declaration that refuses ends the command, and so
-        does one for a component other than the one the manifest names.
+        ``only`` reads a single component's. The Component Outputs are read first, so a deployed
+        component the list leaves out is refused, and one listed `enabled: false` that isn't
+        registered is left out. A declaration that refuses ends the command, and so does one for a
+        component other than the one its template manifest names.
         """
         if self._declared is not None:
             return {key: found for key, found in self._declared.items() if only in (None, key)}
+        self.published()
         jobs = [
             (repository.key, component)
             for repository in self.repositories
             for component in repository.components
             if only in (None, (repository.key, component.key))
+            and (component.key not in self.off or component.key in self.registered())
         ]
 
         def read(
@@ -182,7 +200,7 @@ class Planning:
             found = declaration.read(self.cli(repository, component.command))
             if found.key != component.key:
                 raise failed(
-                    f"{component.command} declares the component {found.key}; the manifest "
+                    f"{component.command} declares the component {found.key}; its template manifest "
                     f"names {component.key}."
                 )
             return (repository, component.key), found
@@ -199,37 +217,78 @@ class Planning:
             self._declared = found
         return found
 
+    def steps(
+        self, declarations: dict[tuple[str, str], declaration.Declaration]
+    ) -> tuple[Node, ...]:
+        """Every step of the components ``declarations`` holds, in the platform's order."""
+        declared = listing.narrowed(self.repositories, {key for _, key in declarations})
+        return order(ordered(declared, declarations), declarations)
+
     def graph(self, declarations: dict[tuple[str, str], declaration.Declaration]) -> Graph:
-        """The platform's graph, with the outputs the instance's Component Outputs hold now."""
-        return graph(order(self.repositories, declarations), self.published())
+        """The platform's graph, with the outputs the instance's Component Outputs hold now: every
+        enabled component's steps, then the destroys of each component listed `enabled: false`
+        that is still registered, newest first."""
+        refuse_requiring_off(declarations, self.off)
+        steps = self.steps(declarations)
+        whole = graph(steps, self.published())
+        off = {node.id for node in steps if node.component in self.off}
+        if not off:
+            return whole
+        return destroying.joined(
+            whole.part({node.id for node in whole.nodes if node.id not in off}),
+            destroying.graph(
+                steps,
+                whole.edges,
+                {node.id for node in steps if node.id in off and destroyable(node)},
+            ),
+        )
+
+    def registered(self) -> set[str]:
+        """The components the Component Outputs record; none before the state account holds any."""
+        if self._published is not None:
+            return set()
+        return applied.registered(self.outputs().taken())
+
+    def refuse_off(self, key: str) -> None:
+        """Refuse a component listed `enabled: false` that isn't registered: no walk holds its
+        steps."""
+        if key in self.off and key not in self.registered():
+            raise Stop(
+                "failed",
+                f"{key} is listed `enabled: false` and isn't registered, so it has no steps to "
+                "run. Nothing has changed.",
+                reason=USAGE,
+            )
 
     def published(self) -> set[str]:
         """The outputs the instance's Component Outputs hold now, as `<component>/<name>`."""
         if self._published is not None:
             return self._published
         if not self.repositories:
-            raise failed("The release names none of the instance's repositories.")
+            raise failed(
+                "The instance's repositories hold none of the components components.json lists."
+            )
+        found = self.outputs().taken()
+        applied.refuse_unlisted(found, self.held, listed_components(self.copies))
+        return applied.published(found)
+
+    def outputs(self) -> applied.Outputs:
+        """The Component Outputs, read once."""
         if self._outputs is None:
             block = Block("", self.footer)
             block.message = "Reading the Component Outputs"
             self._outputs = self.screen.run_live(
-                block, applied.attempt, self.instance, self.manifest, self.copies, self.log
+                block, applied.attempt, self.instance, self.copies, self.log
             )
-        found = self._outputs.taken()
-        for note in applied.unlisted_notes(found, self.release, self.listed):
-            self.screen.note(note, "orange1")
-        return applied.published(found)
+        return self._outputs
 
     def node(self, name: str) -> Node:
         """The step named `repository/component/step`, reading only its component's declaration,
         or by its name alone when exactly one step of the instance has it, reading every one."""
         parts = name.split("/")
         if len(parts) != 3:
-            matched = [
-                node
-                for node in order(self.repositories, self.declarations())
-                if node.step.name == name
-            ]
+            declarations = self.declarations()
+            matched = [node for node in self.steps(declarations) if node.step.name == name]
             if len(matched) == 1:
                 return matched[0]
             if not matched:
@@ -248,6 +307,7 @@ class Planning:
             if len(parts) == 3 and (repository.key, component.key) == (parts[0], parts[1])
         ]
         for repository, component in holding:
+            self.refuse_off(component.key)
             only = Repository(repository.key, (component,))
             nodes = order((only,), self.declarations((repository.key, component.key)))
             found = next((node for node in nodes if node.id == name), None)
@@ -259,15 +319,17 @@ class Planning:
 
     def stem(self, node: Node) -> str:
         """The prefix of a step's files in the run's `plans/`: its place, component and name."""
-        return f"{node.place:03d}-{node.component}-{node.step.name}"
+        destroy = "-destroy" if node.destroy else ""
+        return f"{node.place:03d}-{node.component}-{node.step.name}{destroy}"
 
     def saved_plan(self, node: Node) -> Path | None:
-        """Where a deploy step's plan is saved, when this pass saves plans; None for a check.
+        """Where a deploy step's plan is saved, when this pass saves plans; None for a check, but
+        one whose destroy deletes something.
 
         The component writes the plan's record beside it as `<plan>.json`, and a Terraform step's
         plan file at it.
         """
-        if not self.saving or node.step.check:
+        if not self.saving or not node.deploys:
             return None
         return self.record.file("plans", f"{self.stem(node)}.plan")
 
@@ -282,6 +344,8 @@ class Planning:
             "plan",
             "--step",
             node.step.name,
+            *(["--destroy"] if node.destroy else []),
+            *(["--foundation"] if node.foundation else []),
             "--platform-version",
             self.manifest.platform_version,
             "--json",
@@ -330,9 +394,10 @@ class Planning:
         self.screen.begin(PART)
 
     def described(self, planned: Planned) -> dict:
-        """A step's ending as the run's record and `plan.json` hold it."""
+        """A step's ending as the run's record and `plan.json` hold it, with its place in the
+        run's walk, by which `status` names it."""
         plan_file = self.relative(planned.plan_file) if planned.plan_file else None
-        return {**planned.describe(), "plan_file": plan_file}
+        return {**planned.describe(), "place": planned.node.place, "plan_file": plan_file}
 
     def show(self, planned: Planned) -> None:
         """Record one step and write its event, once it and every step before it has ended; the
@@ -444,7 +509,8 @@ class Planning:
     def report_lines(self, found: Sequence[Planned], *, posted: bool = False) -> list[Text]:
         """The plan as `plan`, the initial deployment and the apply's question show it, an empty
         line a gap: each step whose plan changes something, each deferred deploy step, the steps
-        counted by outcome, then the checks that didn't pass, those that block first. ``posted``
+        counted by outcome, the checks that didn't pass, those that block first, then the checks a
+        destroy planned ahead of their turn (`waiting_lines`). ``posted``
         is how a pull request's description holds it: no file of the run, nothing wrapped."""
         lines: list[Text] = []
         changes = planned_changes(found)
@@ -460,6 +526,33 @@ class Planning:
         lines += [Text(line, style=style) for line, style in tallied(found)]
         lines += self.check_lines(BLOCKING_NOT_PASSED, blocking(found), posted=posted)
         lines += self.check_lines(REMAINING, remaining(found), posted=posted)
+        lines += self.waiting_lines(found, posted=posted)
+        return lines
+
+    def waiting_lines(self, found: Iterable[Planned], *, posted: bool = False) -> list[Text]:
+        """Each deferred check a destroy planned ahead that has items not passed as things stand,
+        or whose plan found none and says why: its name, its count of items or that reason, the
+        step it waits behind, and its file or the run log, unless ``posted``; a gap before each."""
+        checks = [
+            item
+            for item in found
+            if item.status == DEFERRED and item.started and (item.found or item.message)
+        ]
+        if not checks:
+            return []
+        lines = [Text(), Text(DEFERRED_NOT_PASSED, style="bold")]
+        for item in checks:
+            lines += [Text(), Text(named(item.node), style="bold")]
+            if item.message:
+                lines.append(Text(f"- couldn't be planned ahead: {item.message}"))
+                if not posted:
+                    lines.append(Text(f"- its output is in {self.relative(self.record.log_path)}"))
+            else:
+                lines.append(Text(f"- {handoffs.counted(item)}"))
+            lines.append(Text(f"- {item.waits}"))
+            file = self.check_file(item)
+            if file is not None and not posted:
+                lines.append(self.file_line(file))
         return lines
 
     def report(self, found: Sequence[Planned]) -> None:
@@ -471,6 +564,21 @@ class Planning:
         """The plan as a pull request's description holds it."""
         lines = [line.plain for line in self.report_lines(found, posted=True)]
         return "\n".join(lines).strip("\n")
+
+
+def refuse_requiring_off(
+    declarations: dict[tuple[str, str], declaration.Declaration], off: frozenset[str]
+) -> None:
+    """Refuse an enabled component that requires one listed `enabled: false`, which is destroyed
+    after it applies."""
+    for (_, key), declared in sorted(declarations.items()):
+        if key in off:
+            continue
+        for needed in sorted(declared.required & off):
+            raise failed(
+                f"{key} requires {needed}: set it to `enabled: false` too, or keep {needed} "
+                "enabled."
+            )
 
 
 def no_step(name: str) -> Stop:
@@ -498,6 +606,8 @@ PLAN_SUMMARY = "Plan Summary:"
 STOPPED_AT = "Stopped at a blocking check:"
 BLOCKING_NOT_PASSED = "Blocking checks not passed:"
 REMAINING = "Remaining items from non-blocking check failures:"
+DEFERRED_NOT_PASSED = "Deferred checks, not passed as things stand, due in their turn:"
+READERS = "Left standing, these read what it destroys:"
 
 
 def posted_words(text: str) -> list[str]:
@@ -681,7 +791,7 @@ def planned_changes(found: Iterable[Planned]) -> list[Planned]:
 
 def deferred_steps(found: Iterable[Planned]) -> list[Planned]:
     """The deploy steps deferred behind a step upstream of them, planned in their turn."""
-    return [item for item in found if item.status == DEFERRED and not item.node.step.check]
+    return [item for item in found if item.status == DEFERRED and item.node.deploys]
 
 
 def asked(found: Iterable[Planned]) -> list[Planned]:

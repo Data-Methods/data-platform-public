@@ -1,6 +1,6 @@
 """Running a component's CLI as its own process, through the engine's common interface.
 
-Each component runs as `uv run --locked <command>` in its own checkout, so it keeps its own
+Each component runs under `uv run --locked` in its own checkout, so it keeps its own
 engine version. With `--json` it writes one JSON object per line to stdout, its result last;
 what it writes for a person goes to stderr and the run's log. Values a person supplies go only
 to its stdin, as one JSON document, so they never reach the log.
@@ -219,13 +219,34 @@ def signed_out(call: Call) -> bool:
     return call.status in ("failed", ERROR) and AZURE_TOKEN_CACHE in said
 
 
+# Runs the console script ``sys.argv[1]`` names, as its launcher would, in the environment's own
+# python: Windows Attack Surface Reduction can block the launchers uv writes, and every release's
+# components have their entry points, `__main__` or not. Where two distributions name the same
+# script it takes the first in the order the environment lists its distributions, as no launcher
+# refuses; where none does, its last line says so.
+LOADER = (
+    "import sys; from importlib.metadata import entry_points; "
+    "found = list(entry_points(group='console_scripts', name=sys.argv[1])); "
+    'found or sys.exit(sys.argv[1] + " isn\'t installed in this environment."); '
+    "sys.argv = sys.argv[1:]; sys.exit(found[0].load()())"
+)
+
+
+def loaded(command: str) -> list[str]:
+    """How a component's command starts in its environment: its entry point, loaded by name.
+
+    `-P` keeps the working directory, the checkout, off the import path, as a launcher does.
+    """
+    return ["python", "-P", "-c", LOADER, command]
+
+
 def uv_run(command: str, project: Path | None) -> list[str]:
     """The launcher: `uv run --locked`, from the checkout's own project or from the target's
     fetched template source."""
     launcher = [processes.executable("uv"), "run", "--locked"]
     if project is not None:
         launcher += ["--project", str(project)]
-    return [*launcher, command]
+    return [*launcher, *loaded(command)]
 
 
 def uv_error(stderr: list[str]) -> list[str] | None:
@@ -376,6 +397,10 @@ def usage(call: Call) -> bool:
     return call.status == USAGE or (call.status == ERROR and call.reason == USAGE)
 
 
+# The commands that take the instance's enabled components as the ones present.
+PRESENT = frozenset({"steps", "plan", "apply", "migrate"})
+
+
 @dataclass(frozen=True)
 class Cli:
     """A component's CLI in its checkout; ``project`` runs another source's CLI against it."""
@@ -384,6 +409,9 @@ class Cli:
     checkout: Path
     log: Log
     project: Path | None = None
+    # The components the instance lists enabled, which `steps`, `plan`, `apply` and `migrate`
+    # take as the ones present.
+    components: frozenset[str] | None = None
 
     @property
     def environment(self) -> Path:
@@ -392,7 +420,12 @@ class Cli:
 
     def argv(self, *arguments: str) -> list[str]:
         repository = ["--repo", str(self.checkout)] if self.project is not None else []
-        return [*uv_run(self.command, self.project), *repository, *arguments]
+        present = (
+            ["--components", ",".join(sorted(self.components))]
+            if self.components is not None and arguments[:1] and arguments[0] in PRESENT
+            else []
+        )
+        return [*uv_run(self.command, self.project), *repository, *arguments, *present]
 
     def _once(
         self,
