@@ -86,10 +86,6 @@ class Step:
     def check(self) -> bool:
         return self.type == CHECK
 
-    @property
-    def terraform(self) -> bool:
-        return self.kind == "terraform"
-
 
 @dataclass(frozen=True)
 class InitialDeployment:
@@ -108,8 +104,9 @@ class Declaration:
     command: str
     preflight: str | None
     steps: tuple[Step, ...]
-    # The steps whose apply publishes a Managed Repository's adoption state, one per role.
-    adoption_steps: tuple[str, ...] = ()
+    # Each step whose apply publishes a Managed Repository's adoption state, and the repository's
+    # role.
+    adoption_steps: Mapping[str, str] = field(default_factory=dict)
     # Each component it declares a dependency on, and whether the configuration switches it on;
     # an input from one switched off is absent.
     dependencies: Mapping[str, bool] = field(default_factory=dict)
@@ -170,7 +167,10 @@ def declaration(document: dict, command: str) -> Declaration:
             component.get("command") or command,
             preflight["description"] if preflight else None,
             tuple(_step(step) for step in document["steps"]),
-            tuple(item["adoption"]["step"] for item in document.get("managed_repositories") or ()),
+            {
+                item["adoption"]["step"]: item["role"]
+                for item in document.get("managed_repositories") or ()
+            },
             {
                 item["component"]: item.get("enabled") is not False
                 for item in document.get("dependencies") or ()

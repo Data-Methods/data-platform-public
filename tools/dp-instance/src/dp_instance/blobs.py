@@ -38,8 +38,11 @@ RESOURCE = "https://storage.azure.com/"
 REFRESH_BEFORE = 240
 # Seconds before the Azure CLI is asked again when the token it gave is still about to expire.
 REFRESH_AGAIN = 60
-# How long the Azure CLI has to issue a token, in seconds.
+# How long the Azure CLI has to issue a token, in seconds, while the command can hold the run
+# lock, whose lease the token's renewal must not outlast.
 TOKEN_SECONDS = 30
+# How long it has to issue a command's first, which taking the run lock needs, so nothing is held.
+FIRST_TOKEN_SECONDS = 120
 # The token claims that name its account, in order of preference: a person's, then an
 # application's.
 NAMES = ("upn", "unique_name", "preferred_username", "appid")
@@ -72,9 +75,9 @@ class Response:
         return self.headers.get(name.lower())
 
 
-def issue(tenant: str) -> tuple[str, float]:
-    """A token for Azure Storage in ``tenant`` from the Azure CLI, and when it expires, in
-    seconds since the epoch."""
+def issue(tenant: str, seconds: float) -> tuple[str, float]:
+    """A token for Azure Storage in ``tenant`` from the Azure CLI, which has ``seconds`` to issue
+    it, and when it expires, in seconds since the epoch."""
     found = processes.run(
         "az",
         "account",
@@ -87,7 +90,7 @@ def issue(tenant: str) -> tuple[str, float]:
         "json",
         "--only-show-errors",
         check=False,
-        timeout=TOKEN_SECONDS,
+        timeout=seconds,
     )
     if not found.ok:
         message = (
@@ -142,7 +145,8 @@ class Token:
         with self._lock:
             now = clock.now()
             if self._value is None or (self._expires - now < REFRESH_BEFORE and now >= self._again):
-                self._value, self._expires = issue(self.tenant)
+                seconds = FIRST_TOKEN_SECONDS if self._value is None else TOKEN_SECONDS
+                self._value, self._expires = issue(self.tenant, seconds)
                 self._again = clock.now() + REFRESH_AGAIN
             return self._value
 

@@ -101,9 +101,11 @@ def comment(
     own: str,
     planned: Sequence[str],
     notes: Sequence[str] = (),
+    sources: Sequence[str] = (),
 ) -> str | None:
     """The comment holding the plan of ``said`` on its pull request at ``own``: the marker, the
-    commit planned in each repository, ``planned``, any ``notes`` on it, the target's or branch's
+    commit planned in each repository, ``planned``, any ``notes`` on it, the templates the target
+    takes at a source, ``sources``, the target's or branch's
     pull requests, ``pulls``, what is merged and not applied, then the plan's ``report``, cut to
     fit with ``command`` naming the rest; None when even those leave no room for it."""
     head = [
@@ -111,6 +113,7 @@ def comment(
         f"Plan of {span(said)}, each other repository at main.",
         *planned,
         *notes,
+        *(["", "Template sources:", "", *(f"- {item}" for item in sources)] if sources else []),
         "",
         f"Its pull requests. {TOGETHER.rstrip('.')}:",
         *(f"- {url}{' (this one)' if url == own else ''}" for url in pulls),

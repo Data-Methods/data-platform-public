@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -176,6 +177,16 @@ class Record:
             **({"by": self.by} if self.by else {}),
         }
         self.save()
+
+    def cut(self, stop: Stop) -> None:
+        """Save that ``stop`` ended the run, or again how it says it ended, since that save may be
+        what was cut short. A record the disk refuses stays as last saved."""
+        with suppress(OSError, Stop):
+            if self.status == "running":
+                self.result(stop.ends, stop.message)
+                self.stop(stop.status, stop.detail.get("reason", stop.status), stop.message)
+            else:
+                self.save()
 
     def result(self, status: str, message: str | None, **detail: Any) -> None:
         """Keep how the command ended, as its result says it, saved with the run's end."""

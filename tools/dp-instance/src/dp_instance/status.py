@@ -1,9 +1,8 @@
 """`dp-instance` alone, or `status`: where the instance stands, planning nothing.
 
-It states facts and suggests nothing: what the platform runs, what is under way, such as who holds
-the run lock and dp-instance's open pull requests, what an apply left, the components an apply of
-one component left behind, each template source `main` runs, the releases to move to, the last
-run when it didn't complete, then each repository with its template's version and its components.
+It says what the platform runs, who holds the run lock, what there is to merge and release, then
+what there is to apply, each template source `main` runs, the releases to move to, the last run when
+it didn't complete, then each repository with its template's version and its components.
 It reads each repository's `main` from GitHub into copies of its own, never your checkouts, so it
 takes no run lock and reads beside any other command. The only commands it starts are the GitHub
 CLI's reads, the Azure CLI's token and read-only component commands: the first repository's
@@ -38,6 +37,7 @@ from . import (
 from .active import Held
 from .instance import COMPONENTS, INFRASTRUCTURE, listed_components
 from .manifest import candidate_number, dp_instance_entry, family, version_key
+from .one_component import said
 from .outcome import NO_CHANGES, UNREAD, Result, Stop
 from .screen import GAP, Screen, grouped, link
 from .session import Session
@@ -57,19 +57,18 @@ RUNNING = {
     ),
     None: "Under way, or ended without its record saying how.",
 }
-# What status says when no upgrade or pull request is open, and nothing is left to apply.
-NO_CHANGE = "Nothing under way."
+# The two lists of what is left to do, in the order a person does them, and what status says when
+# both are read and empty.
+TO_MERGE = "To merge and release:"
+TO_APPLY = "To apply, with dp-instance apply:"
+NO_CHANGE = "Nothing to apply, merge or release."
+# What status says of the list to apply when the shared state, which records the components behind
+# an output, can't be read.
+BEHIND_UNREAD = (
+    "not all known: the shared state, which says what reads an output that changed, wasn't read."
+)
 # What follows a Template Repository Key in its Release Repository's name.
 TEMPLATE = "-template"
-# What status says over each component an apply of one component left behind, with the outputs
-# it reads that changed.
-NOT_AT_MAIN = "Not at main, behind an output that changed:"
-# What status says of the Adoption PRs left open.
-LEFT_OPEN = (
-    "No run waits for these.",
-    "The Completion Check, dp-instance plan ending with no changes, passes once each is merged and "
-    "released.",
-)
 
 
 def _versions(session: Session, detail: dict, held: dict[str, Held]) -> None:
@@ -99,6 +98,12 @@ def _versions(session: Session, detail: dict, held: dict[str, Held]) -> None:
         raise targets.unnamed(held)
     if standing.going is not None:
         # An upgrade merged in part: the header names both, and no other release is offered.
+        return
+    if all(item.version is None for item in held.values()):
+        # Every template at a source follows its Development Repository, not a release.
+        detail["current"] = running.SOURCES
+        detail["platform_version"], detail["upgrade_available"] = None, None
+        detail["unread"], detail["releases"] = [], []
         return
     version = standing.published_as or standing.at
     stable = candidate_number(version) is None
@@ -140,7 +145,6 @@ def _own_version(session: Session, detail: dict) -> None:
         "installed": installed.version(),
         "newest": newest,
         "offered": tool.version if tool is not None else None,
-        "minimum": bool(tool and tool.minimum),
         "platform_version": version,
     }
 
@@ -158,6 +162,15 @@ def _runs(
     detail["platform"] = running.said(instance, releases, outputs, copies)
     detail["merged"] = running.merged(instance, outputs, copies, commits)
     detail["left_to_apply"] = running.left(instance, outputs, detail["merged"], copies, commits)
+    detail["undeployed"] = running.undeployed(outputs, detail["merged"], copies)
+    try:
+        detail["holders"] = {
+            component.key: repository.key
+            for repository in listing.of(copies)
+            for component in repository.components
+        }
+    except Stop:
+        detail["holders"] = {}
     return outputs
 
 
@@ -177,8 +190,8 @@ def _branches(session: Session, detail: dict, copies: dict[str, Path]) -> None:
 def _sources(
     session: Session, detail: dict, held: dict[str, Held], copies: dict[str, Path]
 ) -> None:
-    """Record each template at a source on `main`: the ref it was taken from, who merged it and
-    the release commit and Template Version it replaced, as `main`'s history says them."""
+    """Record each template at a source on `main`: the ref it was taken from, who merged it, and
+    its Development Repository's `main`, as GitHub says it."""
     detail["sources"] = []
     if all(item.version is not None for item in held.values()):
         return
@@ -192,13 +205,15 @@ def _sources(
 
 def _behind(session: Session, detail: dict) -> None:
     """Each component an apply of one component left behind an output that changed, as the
-    shared state records it, read whoever holds the run lock; none when it can't be read."""
+    shared state records it, read whoever holds the run lock; none before there is a shared
+    state, or when it can't be read, which its line says."""
     detail["behind"] = {}
+    if detail["shared_state"] is not None:
+        return
     try:
-        if detail["shared_state"] is None:
-            detail["behind"] = session.located().behind()
-    except Stop:
-        pass
+        detail["behind"] = session.located().behind()
+    except Stop as stop:
+        detail["shared_state"], detail["behind_read"] = f"not read: {stop.message}", False
 
 
 def _adoption(
@@ -285,7 +300,7 @@ def _pending(
 def _shared(session: Session, detail: dict) -> lock.Holder | None:
     """Who holds the run lock. Before the state account exists, or without the shared state's
     container, nothing does."""
-    detail["shared_state"] = None
+    detail["shared_state"], detail["behind_read"] = None, True
     try:
         found = session.located()
         try:
@@ -300,10 +315,11 @@ def _shared(session: Session, detail: dict) -> lock.Holder | None:
                 f"missing: container {CONTAINER} in storage account {found.location.account} "
                 "doesn't exist"
             )
+            detail["behind_read"] = False
             return None
         held = lock.held(found)
     except Stop as stop:
-        detail["shared_state"] = f"not read: {stop.message}"
+        detail["shared_state"], detail["behind_read"] = f"not read: {stop.message}", False
         return None
     holder = held[0] if held is not None else None
     detail["lock"] = asdict(holder) if holder is not None else None
@@ -427,7 +443,8 @@ def _instance(session: Session, detail: dict, run: str) -> None:
         _versions(session, detail, held)
     except Stop as stop:
         # A release this dp-instance can't read is shown by the stop, which names the one that can.
-        said = stop.message if stop.detail.get("reason") == UNREAD else f"unknown: {stop.message}"
+        known = stop.detail.get("reason") == UNREAD
+        said = stop.message if known else f"unknown: {stop.message}"
         detail["release_unknown"] = said
     _own_version(session, detail)
     outputs = _runs(session, detail, copies, commits)
@@ -459,76 +476,120 @@ def _show_held(screen: Screen, detail: dict) -> None:
         screen.section("Run lock:", lines)
 
 
-def _show_changes(screen: Screen, detail: dict) -> None:
-    """What is merged and not applied, dp-instance's open pull requests, each template source
-    `main` runs."""
-    merged = detail["merged"].lines()
-    screen.section(running.MERGED, merged)
-    screen.blank()
-    if detail.get("branches_unread"):
-        screen.labelled("Open pull requests:", f"not read: {detail['branches_unread']}")
-    screen.section(
-        "Open pull requests:",
-        [
-            Text.assemble(
-                f"{item['branch']}  ", link(item["url"], item["url"]), f"  by {item['by']}"
-            )
-            for item in detail["branches"]
-        ],
-    )
-    if detail.get("sources_unread"):
-        screen.labelled("Sources:", f"not read: {detail['sources_unread']}")
-    screen.section(
-        "Sources:",
-        [Text(_source_said(item)) for item in detail["sources"]],
-    )
-    unread = detail.get("branches_unread")
-    none = not detail["branches"] and not merged
-    none = none and not detail["left_to_apply"] and not detail["behind"]
-    # What is merged and not applied is known only once the Component Outputs are read.
-    if none and not unread and detail["pending"] is not None:
-        screen.note(NO_CHANGE)
+def _to_merge(detail: dict) -> list[Text]:
+    """Each open pull request of dp-instance's to merge, and each Adoption PR to merge or
+    release."""
+    lines = [
+        Text.assemble(
+            f"- Merge {item['branch']}, by {item['by']}: ", link(item["url"], item["url"])
+        )
+        for item in detail["branches"]
+    ]
+    lines += [
+        Text.assemble(
+            f"- {adoption.left(item).capitalize()} the Adoption PR: ",
+            link(item["url"], item["url"]),
+        )
+        for item in detail["adoption_prs"]
+    ]
+    if adoption.may_hold_runs(detail["adoption_prs"]):
+        lines.append(Text(adoption.RELEASE_SOON))
+    return lines
 
 
-def _source_said(item: dict) -> str:
-    """A source's line: its template, commit, ref, who merged it and the release commit it
-    replaced."""
-    ref = f", from {item['ref']}" if item["ref"] else ""
-    said = f"{item['template']} at {item['commit'][:7]}{ref}, by {item['by']}"
-    if item["release_commit"]:
-        said += f"; the release has {item['release_commit'][:7]} ({item['release_version']})"
-    return said
+def _to_apply(detail: dict) -> list[Text]:
+    """What an apply would bring to the platform, by repository: each commit merged and not
+    applied, the components an apply left, those not deployed, and each that reads an output
+    that changed since."""
+    rows: dict[str, list[str]] = {}
+    for item in detail["merged"].commits:
+        rows.setdefault(item["repository"], []).append(item["subject"])
+    for item in detail["merged"].unknown:
+        rows.setdefault(item["repository"], []).append(item["message"])
+    holders = detail["holders"]
+    left: dict[str, list[str]] = {}
+    for key in detail["left_to_apply"]:
+        left.setdefault(holders.get(key, key), []).append(key)
+    others = {holders.get(key, key) for key in (*detail["undeployed"], *detail["behind"])}
+    for repository, keys in left.items():
+        # The repository's commits are applied to its other components, and none of those is to
+        # apply for another reason.
+        only = "only " if repository in rows and repository not in others else ""
+        are = "is" if len(keys) == 1 else "are"
+        rows.setdefault(repository, []).append(f"{only}{said(keys)} {are} left to apply")
+    undeployed: dict[str, list[str]] = {}
+    for key in detail["undeployed"]:
+        undeployed.setdefault(holders.get(key, key), []).append(key)
+    for repository, keys in undeployed.items():
+        arent = "isn't" if len(keys) == 1 else "aren't"
+        rows.setdefault(repository, []).append(f"{said(keys)} {arent} deployed")
+    for key, names in detail["behind"].items():
+        # An apply that couldn't compare its outputs names its component alone.
+        changed = [name for name in names if "/" in name]
+        unsure = [name for name in names if "/" not in name]
+        for read, how in ((changed, "changed"), (unsure, "may have changed")):
+            if read:
+                row = f"{key} reads {said(read)}, which {how}"
+                rows.setdefault(holders.get(key, key), []).append(row)
+    return grouped((repository, fact) for repository, facts in rows.items() for fact in facts)
 
 
 def _show_left(screen: Screen, detail: dict) -> None:
-    """How the last apply from `main` stopped partway and what it left, where this workstation's
-    last apply stopped and went past while a component is pending, and each Adoption PR still to
-    merge or release."""
-    places = detail.get("places") or {}
-
-    def named(step: str) -> str:
-        return step_name(places.get(step, 0), step)
-
+    """What there is to merge and release, then what there is to apply, or that there is
+    neither; and where this workstation's last apply stopped and went past while a component is
+    pending."""
+    merging, applying = _to_merge(detail), _to_apply(detail)
+    unread, unsaid = detail.get("branches_unread"), detail.get("adoption_unread")
     screen.blank()
+    if unread:
+        screen.labelled(TO_MERGE, f"not read: {unread}")
+    if unsaid:
+        screen.labelled("Adoption PR:", f"not read now: {unsaid}")
+        # Whether the platform is deployed is known only once the Component Outputs are read.
+        if detail["pending"] is not None:
+            screen.note(adoption.RELEASE_SOON)
+    screen.section(TO_MERGE, merging)
     if detail.get("pending_unread"):
-        screen.labelled("Left to apply:", f"not checked: {detail['pending_unread']}")
-    screen.section("Left to apply:", [Text(f"- {key}") for key in detail["left_to_apply"]])
-    screen.section(
-        NOT_AT_MAIN,
-        grouped((key, name) for key, names in detail["behind"].items() for name in names),
-    )
+        screen.blank()
+        screen.labelled("To apply:", f"not checked: {detail['pending_unread']}")
+    elif not detail["behind_read"]:
+        screen.blank()
+        screen.labelled("To apply:", BEHIND_UNREAD)
+    screen.section(TO_APPLY, applying)
+    # Known only once the Component Outputs and the shared state are read.
+    known = detail["pending"] is not None and detail["behind_read"]
+    if known and not (merging or applying or unread or unsaid):
+        screen.note(NO_CHANGE)
     if detail["pending"]:
+        places = detail.get("places") or {}
+
+        def named(step: str) -> str:
+            return step_name(places.get(step, 0), step)
+
         if detail["stopped_at"]:
             screen.section("Last apply here stopped at:", [Text(named(detail["stopped_at"]))])
         past = [Text(f"- {named(step)}") for step in detail["went_past"]]
         screen.section("Last apply here went past:", past)
-    if detail.get("adoption_unread"):
-        screen.labelled("Adoption PR:", f"not read now: {detail['adoption_unread']}")
-    for item in detail["adoption_prs"]:
-        left = Text(f"{adoption.left(item).capitalize()} it.")
-        screen.section(f"Adoption PR ({item['state']}):", [link(item["url"], item["url"]), left])
-    if detail["adoption_prs"]:
-        screen.section("Left open:", [Text(line) for line in LEFT_OPEN])
+
+
+def _show_sources(screen: Screen, detail: dict) -> None:
+    """Each template source `main` runs."""
+    screen.blank()
+    if detail.get("sources_unread"):
+        screen.labelled("Sources:", f"not read: {detail['sources_unread']}")
+    screen.section("Sources:", [Text(_source_said(item)) for item in detail["sources"]])
+
+
+def _source_said(item: dict) -> str:
+    """A source's line: `at main` with `main`'s commit when it holds exactly `main`'s files, else
+    its commit, ref and who merged it, and `main`'s commit."""
+    if item["at_main"]:
+        return f"{item['template']} at main ({item['main_commit'][:7]})"
+    ref = f", from {item['ref']}" if item["ref"] else ""
+    return (
+        f"{item['template']} at {item['commit'][:7]}{ref}, by {item['by']}; main is at "
+        f"{item['main_commit'][:7]}"
+    )
 
 
 def _show_releases(screen: Screen, detail: dict) -> None:
@@ -627,12 +688,13 @@ def status(session: Session) -> Result:
     screen.header(instance.key, detail["platform"], f"dp-instance {own}")
     screen.blank()
     _show_held(screen, detail)
-    _show_changes(screen, detail)
     _show_left(screen, detail)
+    _show_sources(screen, detail)
     _show_releases(screen, detail)
     _show_last_run(screen, detail["last_run"], last)
     _show_repositories(screen, detail)
     screen.read()
     detail.update(detail.pop("merged").describe())
-    del detail["left_to_apply"]
+    for internal in ("left_to_apply", "holders", "undeployed", "behind_read"):
+        del detail[internal]
     return Result("status", NO_CHANGES, None, detail)

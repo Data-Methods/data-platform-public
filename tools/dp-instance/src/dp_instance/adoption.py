@@ -22,6 +22,14 @@ SCHEMAS = (1,)
 # Adoption PR states with work left: merge and release, or release once merged.
 OUTSTANDING = ("open", "merged")
 ADOPTION = ("repo", "adoption", "--json")
+# The role of the pipelines repository, whose release alone starts Dagster's held runs again.
+PIPELINES = "engineering"
+# What its Adoption PR left open, or an apply that stops partway, can mean for the data. Only the
+# step that holds Dagster's runs says for certain that they are.
+MAY_BE_HELD = "Dagster's runs may be held, so no data loads, until"
+RELEASE_SOON = (
+    f"{MAY_BE_HELD} the pipelines repository's Adoption PR is merged and released: do both soon."
+)
 
 
 def _clis(
@@ -83,6 +91,7 @@ def read(
                         {
                             "repository": gitops.repository_name(item["url"]),
                             "managed_by": document["component"],
+                            "role": item["role"],
                             "url": pull["url"],
                             "state": pull["state"],
                         }
@@ -101,6 +110,11 @@ def read(
 def outstanding(found: list[dict]) -> list[dict]:
     """The Adoption PRs still to merge and release, or to release."""
     return [item for item in found if item.get("state") in OUTSTANDING]
+
+
+def may_hold_runs(left: list[dict]) -> bool:
+    """Whether the pipelines repository's Adoption PR is among those ``left``."""
+    return any(item["role"] == PIPELINES for item in left)
 
 
 def reported(found: Mapping[str, tuple[str, str | None]]) -> list[dict]:

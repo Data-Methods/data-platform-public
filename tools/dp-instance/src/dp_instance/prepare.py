@@ -3,7 +3,8 @@ requests.
 
 With `--to` it is a Platform Upgrade to a published Platform Version, or to a candidate's
 manifest file, on `platform-<version>`; with `--source`, the manifest `main` is on with each named
-template at its Development Repository's commit, on `platform-source/<template>`. It builds in its
+template at its Development Repository's commit, on `platform-source/<template>`; `--to main` is
+`--source <template>=main` for every mapped template. It builds in its
 own copies, from `main` as GitHub holds it (`preparing`), and shows what changes. With
 `--open-prs` it pushes each branch and opens one pull request per repository, or updates those
 open. Nothing else changes: no step runs, nothing is planned and nothing changes in the cloud.
@@ -13,7 +14,7 @@ It takes no run lock: it writes only its own copies, its branches and their pull
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from . import (
@@ -21,8 +22,10 @@ from . import (
     adoption,
     applied,
     github,
+    gitops,
     installed,
     listing,
+    manifest,
     places,
     record,
     sources,
@@ -109,7 +112,7 @@ def _check_dropped(session: Session, target: Manifest, start: str, copies: dict[
 
 
 def _check_adoption(session: Session, copies: dict[str, Path]) -> None:
-    """Refuse an upgrade to another Platform Version until each Managed Repository's Adoption PR from
+    """Refuse an upgrade to another release family until each Managed Repository's Adoption PR from
     the previous upgrade is released, or while one can't be read.
 
     Only a component the Component Outputs record is asked: one not deployed yet has no Managed
@@ -184,27 +187,38 @@ def _guard_sources(
     held: Mapping[str, Held],
     copies: Mapping[str, Path],
     named: Mapping[str, str] | None,
+    built: Collection[str],
     *,
     open_prs: bool,
 ) -> None:
     """Ask before a target replaces a source another person merged, and refuse another person's
-    open pull request of a source branch this names; without ``open_prs``, notes only."""
+    open pull request of a source branch this names, each only in a repository the build
+    changes; without ``open_prs``, notes only."""
     replaced = {
         key: item
         for key, item in held.items()
-        if item.version is None and target.commit(key) not in (None, item.commit)
+        if key in built and item.version is None and target.commit(key) not in (None, item.commit)
     }
-    if not replaced and not named:
+    changing = [key for key in named or () if key in built]
+    if not replaced and not changing:
         return
     urls = {key: session.instance.components[key].remote for key in copies}
-    if named:
-        sources.refuse_open(session, {key: copies[key] for key in named}, urls, refusing=open_prs)
+    if changing:
+        sources.refuse_open(
+            session, {key: copies[key] for key in changing}, urls, refusing=open_prs
+        )
     found = sources.on_main(session, replaced, copies, urls)
+    if not named:
+        put_back: str | None = targets.title(target)
+    elif all(ref == targets.MAIN for ref in named.values()):
+        put_back = targets.MAIN
+    else:
+        put_back = None
     sources.ask_replace(
         session,
         found,
         {key: entry.commit for key, entry in target.templates.items()},
-        put_back=None if named else targets.title(target),
+        put_back=put_back,
         asking=open_prs,
     )
 
@@ -220,10 +234,13 @@ def _new_run(session: Session, target: Manifest, command: str, goal: str, on: st
         manifest_origin=target.origin,
         started_by={**session.operator, "at": now()},
     )
+    session.name(run)
     run.manifest_path.write_text(target.text, encoding="utf-8")
     run.by = session.operator["who"]
-    session.name(run)
-    session.screen.header(works_on=f"Preparing {targets.title(target)}, from {on}")
+    session.screen.header(
+        works_on=f"Preparing {targets.release(target)} from {on}{', with' if target.sources else ''}",
+        listed=targets.sources(target),
+    )
     session.screen.run_record(session.relative(run.folder) + "/")
     session.screen.emit({"event": "run", "run": run.id, "kind": "prepare", "goal": goal})
     return run
@@ -237,7 +254,7 @@ def _note_same_version(screen: Screen, target: Manifest) -> None:
     if origin[1] != named.commit:
         screen.note(
             f"This dp-instance {named.version} is installed from {origin[1][:7]}, and "
-            f"{targets.title(target)} names {named.commit[:7]}.",
+            f"{targets.release(target)} names {named.commit[:7]}.",
             "orange1",
         )
 
@@ -259,6 +276,8 @@ def prepare(
         option = " ".join(f"--source {name}={ref}" for name, ref in named.items())
     else:
         option = f"--to {to}"
+    if to == targets.MAIN:
+        to, named = None, targets.at_main(instance.components)
     command = f"dp-instance prepare {option}"
     screen.reading("Reading the instance's repositories")
     # A version's or a file's target is read first, so one this dp-instance can't read stops
@@ -269,9 +288,30 @@ def prepare(
             instance.root, [mapped.remote for mapped in instance.components.values()]
         )
         session.logins.update(signed_in)
+    with places.own_set(instance, places.PREPARE) as kind:
+        return _prepare(
+            session, kind, aimed, named, command, option, open_prs=open_prs, auto_merge=auto_merge
+        )
+
+
+def _prepare(
+    session: Session,
+    kind: str,
+    aimed: Manifest | None,
+    named: Mapping[str, str] | None,
+    command: str,
+    option: str,
+    *,
+    open_prs: bool,
+    auto_merge: bool,
+) -> Result:
+    """Build the target, or the one the sources make, in the set of copies ``kind`` names, and
+    open its pull requests when asked."""
+    screen, instance, releases = session.screen, session.instance, session.releases
     with screen.timed("Fetching each repository's main"):
-        mains, copies = session.mains(places.PREPARE)
+        mains, copies = session.mains(kind)
     _check_mains(copies)
+    gitops.check_identity(copies.values())
     held = active.on_main(copies)
     standing = active.standing(held.values(), releases)
     screen.header(instance.key)
@@ -286,7 +326,11 @@ def prepare(
     walked(copies)
     if target.platform_version != start:
         _check_dropped(session, target, start, copies)
-        _check_adoption(session, copies)
+        # A release of the start's family changes no configuration, state or database revision, so
+        # its apply carries it onto the open Adoption PR, and one release of that pull request
+        # deploys both.
+        if manifest.family(target.platform_version) != manifest.family(start):
+            _check_adoption(session, copies)
     refs = branch_refs(named)
     goal = f"prepare: Platform {start} → {targets.title(target)}"
     run = _new_run(session, target, command, goal, f"Platform {start}")
@@ -305,16 +349,21 @@ def prepare(
                 )
                 opening.close_stale(opening.open_branches())
             return nothing_to_prepare(session, run, target)
-        _guard_sources(session, target, held, copies, named, open_prs=open_prs)
-        if named:
-            _show_sources(session, places.records(copies), target, named)
+        recorded = places.records(copies)
         building = build(
             session, run, target, copies, mains, held, standing, refs=refs, start=start
         )
         built = building.built()
+        # Asked and shown only for what the build changes: a source `main` holds needs no step.
+        changing = {key: ref for key, ref in (named or {}).items() if key in built}
+        _guard_sources(session, target, held, copies, named, built, open_prs=open_prs)
+        _show_sources(session, recorded, target, changing)
         building.show(built)
         if not built:
-            return nothing_to_prepare(session, run, target)
+            if open_prs:
+                opening = Opening(building, {}, option, named)
+                opening.close_stale(opening.open_branches())
+            return nothing_to_prepare(session, run, target, held_files=True)
         if not open_prs:
             needs = building.needing(built)
             say_needs(building, needs, option, opened=False)

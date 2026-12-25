@@ -2,16 +2,15 @@
 
 Everyday
   status                               where the instance stands; plans nothing
-  prepare --to VERSION|FILE            build a change to the template code; --open-prs opens it
-  plan [--to | --source | --branch]    plan main, a target or a pushed branch; read only
+  prepare --to VERSION                 build an upgrade; --open-prs opens its pull requests
+  plan [--to VERSION | --branch NAME]  plan main, an upgrade or a pushed branch; read only
   apply                                plan every step, ask, then apply main as merged on GitHub
 
 Setup and access
   setup [--repository URL]             clone what's missing and map the Component Repositories
-  preflight [--to VERSION|FILE]        each component's checks of this workstation
+  preflight [--to VERSION]             each component's checks of this workstation
   template-access setup | check        set up or check this workstation's template access
-  vscode                               keep .dp-instance out of VS Code's repository list
-  self update [--to VERSION|FILE]      install the dp-instance a Release Manifest names
+  self update [--to VERSION]           install the dp-instance a Release Manifest names
 
 Rare
   secret list | set | reload | rotate  list, set, reload or rotate secrets
@@ -39,9 +38,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import threading
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -65,15 +66,18 @@ from . import (
     self_update,
     setup,
     status,
+    targets,
     template_access,
     transient,
-    vscode,
 )
 from .manifest import VERSION
-from .outcome import ERROR, EXIT_CODES, NO_CHANGES, USAGE, Result, Stop
+from .outcome import ERROR, EXIT_CODES, NO_CHANGES, USAGE, Result, Stop, ended_by
 from .screen import Screen
 from .session import Options, Session, terminal
 
+# The help of an option only Data Methods' own instances can use: it works, and a client's help
+# leaves it out.
+UNLISTED = argparse.SUPPRESS
 # What `dp-instance` alone says, reading nothing.
 ALONE = """\
 dp-instance deploys, upgrades and operates one Platform Instance from this workstation.
@@ -107,7 +111,7 @@ def _parser() -> Parser:
         default=argparse.SUPPRESS,
         help="Write one JSON object per line to stdout, ending with the result; never ask.",
     )
-    # Without a terminal, the only way to approve apply, foundation apply and the destroys.
+    # Without a terminal, the only way to approve apply and foundation apply.
     approving = Parser(add_help=False)
     approving.add_argument(
         "--auto-approve",
@@ -116,6 +120,13 @@ def _parser() -> Parser:
             "Approve each change that destroys nothing without asking. A destroy or replacement "
             "still asks, at a terminal."
         ),
+    )
+    # Without a terminal, the only way to approve destroy and foundation destroy.
+    destroy_approving = Parser(add_help=False)
+    destroy_approving.add_argument(
+        "--approve-destroys",
+        action="store_true",
+        help="Approve each destroy that names what it removes, without asking. The run record lists them.",
     )
     # Without a terminal, the only way to approve the secret commands.
     secret_approving = Parser(add_help=False)
@@ -164,8 +175,9 @@ def _parser() -> Parser:
         parents=[common],
         description=(
             "Run each component's own preflight, all at once: its checks of this workstation, its tools, "
-            "its sign-in and its access. From main's code, or with --to or --source the target's "
-            "templates, against copies of origin/main in .dp-instance/preflight/. It changes nothing, starts "
+            "its sign-in and its access. From main's code, or with --to that release's "
+            "templates, against copies of origin/main in .dp-instance/plan/. With --to it also checks "
+            "that Git has a user name and email. It changes nothing, starts "
             "no run and holds no run lock, so it runs beside any command, signed out and before the state "
             "account exists; each preflight says what it needs. Neither prepare, plan nor apply runs one; "
             "foundation plan runs Infrastructure's."
@@ -175,27 +187,23 @@ def _parser() -> Parser:
         "prepare",
         parents=[common],
         description=(
-            "Build a change to the instance's template code on this workstation and show what "
-            "changes in each repository: with --to an upgrade to a Platform Release, or a "
-            "candidate's manifest file; with --source a template's branch or commit from its "
-            "Development Repository. It builds in .dp-instance/prepare/, from main as GitHub holds "
-            "it: each repository's upgrade where its template's commit differs, then that "
+            "Build an upgrade to a Platform Release on this workstation and show what changes in "
+            "each repository. It builds in .dp-instance/prepare/, from main as GitHub holds it: "
+            "each repository's upgrade where its template's commit differs, then that "
             "repository's components' migrate, committing what each wrote. It writes nothing else "
-            "unless --open-prs pushes platform-<version>, or platform-source/<template> for "
-            "--source, and opens or updates one pull request per repository. A person commits "
-            "only values under config/ to a platform- branch, and prepare keeps those commits; "
-            "any other commit there that dp-instance didn't write stops it before any push. It "
-            "ends no-changes, 0, when nothing differs or every pull request merged; "
-            "changes, 2, when something differs or a pull request is left to merge; or error, 1."
+            "unless --open-prs pushes platform-<version> and opens or updates one pull request "
+            "per repository. A person commits only values under config/ to a platform- branch, "
+            "and prepare keeps those commits; any other commit there that dp-instance didn't "
+            "write stops it before any push. It ends no-changes, 0, when nothing differs or every "
+            "pull request merged; changes, 2, when something differs or a pull request is left to merge; or error, 1."
         ),
     )
     target = checking.add_mutually_exclusive_group()
     target.add_argument(
         "--to",
-        metavar="VERSION|FILE",
-        type=_target,
-        help="A published Platform Version whose templates' checks run, such as 2026.11.0, or a "
-        "Release Manifest file.",
+        metavar="VERSION",
+        type=_target_or_main,
+        help="A published Platform Version whose templates' checks run, such as 2026.11.0.",
     )
     _source_option(target)
     # Its own usage error, for a template `--source` names twice, which `main` refuses.
@@ -203,12 +211,9 @@ def _parser() -> Parser:
     target = preparing.add_mutually_exclusive_group(required=True)
     target.add_argument(
         "--to",
-        metavar="VERSION|FILE",
-        type=_target,
-        help=(
-            "A published Platform Version, such as 2026.11.0, or a Release Manifest file, such as "
-            "candidates/2026.11.0/candidate-3.json."
-        ),
+        metavar="VERSION",
+        type=_target_or_main,
+        help="A published Platform Version, such as 2026.11.0.",
     )
     _source_option(target)
     preparing.set_defaults(refused=preparing.error)
@@ -226,22 +231,19 @@ def _parser() -> Parser:
     opening.add_argument(
         "--auto-merge",
         action="store_true",
-        help=(
-            "For Data Methods' development instance: as --open-prs, then turn on GitHub's "
-            "auto-merge, squash, on each pull request."
-        ),
+        help=UNLISTED,
     )
     preparing.add_argument(
         "--auto-approve",
         action="store_true",
-        help="Replace or put back a source another person merged, without asking.",
+        help=UNLISTED,
     )
     planning = commands.add_parser(
         "plan",
         parents=[common],
         description=(
-            "Plan every step of every component, read only: main as GitHub holds it; with --to or "
-            "--source the target prepare builds, built here in .dp-instance/plan/; with --branch "
+            "Plan every step of every component, read only: main as GitHub holds it; with --to "
+            "the upgrade prepare builds, built here in .dp-instance/plan/; with --branch "
             "that branch in each repository that has it, the others at main. Plans go to the run's "
             "folder, and with --update-prs onto the open pull requests of the target or branch, in "
             "one comment per person, edited in place. It ends no-changes, 0; changes, 2, when a step "
@@ -252,9 +254,9 @@ def _parser() -> Parser:
     subject = planning.add_mutually_exclusive_group()
     subject.add_argument(
         "--to",
-        metavar="VERSION|FILE",
-        type=_target,
-        help="A published Platform Version, such as 2026.11.0, or a Release Manifest file.",
+        metavar="VERSION",
+        type=_target_or_main,
+        help="A published Platform Version, such as 2026.11.0.",
     )
     _source_option(subject)
     subject.add_argument(
@@ -268,8 +270,8 @@ def _parser() -> Parser:
         "--step",
         metavar="NAME",
         help=(
-            "Plan one step alone, as things stand, by its full name, repository/component/step, or "
-            "its name alone when only one step has it."
+            "Plan one step alone, as things stand, by its name as a plan prints it, "
+            "component/step, or its last part alone when only one step has it."
         ),
     )
     planned.add_argument("--component", metavar="KEY", help=_component_help("Plan"))
@@ -299,8 +301,9 @@ def _parser() -> Parser:
         "--step",
         metavar="NAME",
         help=(
-            "Apply one step alone, by its full name, repository/component/step, or its name alone "
-            "when only one step has it, against what the components it reads from have published."
+            "Apply one step alone, by its name as a plan prints it, component/step, or its last "
+            "part alone when only one step has it, against what the components it reads from have "
+            "published."
         ),
     )
     alone.add_argument("--component", metavar="KEY", help=_component_help("Apply"))
@@ -316,11 +319,12 @@ def _parser() -> Parser:
     applying.set_defaults(refused=applying.error)
     destroying = commands.add_parser(
         "destroy",
-        parents=[common, approving],
+        parents=[common, destroy_approving],
         description=(
             "Destroy what the platform made, newest first: steps, components, or every component "
             "but the Foundation. It plans each destroy, shows them with each step left standing "
-            "that reads what they remove, and asks once."
+            "that reads what they remove, and asks about them together, then again about each it "
+            "can only plan in its turn."
         ),
     )
     destroying.add_argument(
@@ -330,8 +334,8 @@ def _parser() -> Parser:
         action="append",
         default=[],
         help=(
-            "Destroy one step, by its full name, repository/component/step, or its name alone when "
-            "only one step has it. Repeat it for more. A Foundation step is refused."
+            "Destroy one step, by its name as a plan prints it, component/step, or its last part "
+            "alone when only one step has it. Repeat it for more. A Foundation step is refused."
         ),
     )
     destroying.add_argument(
@@ -349,11 +353,6 @@ def _parser() -> Parser:
         "--instance",
         action="store_true",
         help="Destroy every component, and every Infrastructure step but the Foundation's.",
-    )
-    destroying.add_argument(
-        "--approve-destroys",
-        action="store_true",
-        help="With --auto-approve, approve each destroy without asking. The run record lists them.",
     )
     # Its own usage error, for a scope given wrong, which `main` refuses.
     destroying.set_defaults(refused=destroying.error)
@@ -380,9 +379,9 @@ def _parser() -> Parser:
             "at the newest published Platform Version or the one --to names, through this instance's "
             "template access key; build its environment, run its repo init, set the repository as its "
             "origin and copy the template's sample configuration into its config/, with the repository's "
-            "address. Run it in a folder of its own, which no sync client manages. A repository with any "
-            "commit is refused, and a key Data Methods hasn't registered yet ends it with the request to "
-            "send, making nothing."
+            "address. Run it in a folder of its own, which no sync client manages. It takes an empty "
+            "repository, or one a teardown kept for this instance, and refuses any other; a key Data "
+            "Methods hasn't registered yet ends it with the request to send, making nothing."
         ),
     )
     starting.add_argument(
@@ -390,15 +389,15 @@ def _parser() -> Parser:
         metavar="URL",
         required=True,
         help=(
-            "The instance's own repository on GitHub, https://<host>/<owner>/<name>, which must be empty: "
-            "the checkout takes its name and its origin."
+            "The instance's own repository on GitHub, https://<host>/<owner>/<name>, empty or kept by a "
+            "teardown for this instance: the checkout takes its name and its origin."
         ),
     )
     starting.add_argument(
         "--to",
-        metavar="VERSION|FILE",
+        metavar="VERSION",
         type=_target,
-        help="A published Platform Version, such as 2026.11.0, or a Release Manifest file.",
+        help="A published Platform Version, such as 2026.11.0.",
     )
     starting.add_argument(
         "--instance",
@@ -423,9 +422,9 @@ def _parser() -> Parser:
             "carry on, from this workstation, once the state has moved with only the steps after it."
         ),
     )
-    tearing_down = foundation_commands.add_parser(
+    foundation_commands.add_parser(
         "destroy",
-        parents=[common, approving],
+        parents=[common, destroy_approving],
         help=(
             "Once destroy --instance has removed everything else, move the Terraform state back "
             "into this checkout and destroy the Foundation's steps, newest first, then purge the "
@@ -433,12 +432,6 @@ def _parser() -> Parser:
             "after a stop."
         ),
     )
-    tearing_down.add_argument(
-        "--approve-destroys",
-        action="store_true",
-        help="With --auto-approve, approve each destroy without asking. The run record lists them.",
-    )
-    tearing_down.set_defaults(refused=tearing_down.error)
     joining_parser = commands.add_parser(
         "component", parents=[common], description="Get a joining component's template."
     )
@@ -493,9 +486,9 @@ def _parser() -> Parser:
     )
     updating.add_argument(
         "--to",
-        metavar="VERSION|FILE",
+        metavar="VERSION",
         type=_target,
-        help="A Platform Version, such as 2026.11.0, or a Release Manifest file.",
+        help="A Platform Version, such as 2026.11.0.",
     )
 
     access = commands.add_parser(
@@ -525,18 +518,9 @@ def _parser() -> Parser:
                 action="store_true",
                 # For Data Methods' own pre-release instance only: a named template's key for its
                 # Development Repository. Setup with no template restores every key the vault holds.
-                help=argparse.SUPPRESS,
+                help=UNLISTED,
             )
 
-    commands.add_parser(
-        "vscode",
-        parents=[common],
-        description=(
-            "Add .dp-instance to git.repositoryScanIgnoredFolders in the instance folder's "
-            ".vscode/settings.json, so VS Code's Source Control doesn't list dp-instance's own "
-            "copies of the repositories."
-        ),
-    )
     secret = commands.add_parser(
         "secret", parents=[common], description="List, set, reload or rotate secrets."
     )
@@ -609,10 +593,7 @@ def _source_option(group: argparse.ArgumentParser | argparse._MutuallyExclusiveG
         metavar="TEMPLATE=REF",
         type=_source,
         action="append",
-        help=(
-            "For Data Methods' development instance: that template's branch or full commit in its "
-            "Development Repository, the rest as the instance runs it. Once for each template."
-        ),
+        help=UNLISTED,
     )
 
 
@@ -623,6 +604,12 @@ def _target(text: str) -> str:
     raise argparse.ArgumentTypeError(
         "takes a Platform Version, such as 2026.11.0, or a Release Manifest file"
     )
+
+
+def _target_or_main(text: str) -> str:
+    """A `--to` option's target where `main` may be one: each template's Development Repository
+    `main`."""
+    return text if text == targets.MAIN else _target(text)
 
 
 def _source(text: str) -> tuple[str, str]:
@@ -675,8 +662,6 @@ def _dispatch(arguments: argparse.Namespace, screen: Screen) -> Result:
         return template_access.check(screen, start, arguments.template, instance=arguments.instance)
     if arguments.command == "self":
         return self_update.self_update(screen, start, arguments.to)
-    if arguments.command == "vscode":
-        return vscode.vscode(screen, start)
     options = Options(
         json=arguments.json,
         auto_approve=getattr(arguments, "auto_approve", False),
@@ -807,13 +792,6 @@ def _interrupt(signum: int, frame: FrameType | None) -> None:
     raise KeyboardInterrupt
 
 
-# The signals that end a command as Ctrl-C does: Ctrl-C itself, a SIGTERM, and on POSIX the
-# SIGHUP of a terminal that closed.
-INTERRUPTING = tuple(
-    getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)
-)
-
-
 @contextmanager
 def interrupts_passed_on() -> Iterator[None]:
     """End the command as Ctrl-C does on Ctrl-C, a SIGTERM, or a SIGHUP as its terminal closes,
@@ -822,7 +800,33 @@ def interrupts_passed_on() -> Iterator[None]:
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    before = {number: signal.signal(number, _interrupt) for number in INTERRUPTING}
+    terminals = [output for output in (1, 2) if os.isatty(output)]
+    received: set[int] = set()
+
+    def hung_up(signum: int, frame: FrameType | None) -> None:
+        """The terminal closed: what the command still writes goes nowhere, since writing to it
+        fails, and a signal after the first never stops a step at once, as a second Ctrl-C does:
+        a closing shell sends its own beside the system's."""
+        received.add(signum)
+        with open(os.devnull, "w") as nowhere:
+            for output in terminals:
+                os.dup2(nowhere.fileno(), output)
+        if not components.stopping():
+            _interrupt(signum, frame)
+
+    def terminated(signum: int, frame: FrameType | None) -> None:
+        """A session that ends can send its SIGTERM beside the hang-up, which already stops the
+        command; any further one stops it at once."""
+        beside = signum not in received and getattr(signal, "SIGHUP", None) in received
+        received.add(signum)
+        if not beside:
+            _interrupt(signum, frame)
+
+    handlers = {signal.SIGINT: _interrupt, signal.SIGTERM: terminated}
+    # `nohup` starts a command with the signal ignored, so that it outlives its terminal.
+    if sys.platform != "win32" and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        handlers[signal.SIGHUP] = hung_up
+    before = {number: signal.signal(number, handler) for number, handler in handlers.items()}
     try:
         yield
     finally:
@@ -832,6 +836,16 @@ def interrupts_passed_on() -> Iterator[None]:
 
 def main(argv: list[str] | None = None) -> int:
     utf8_output()
+    # On Windows, a dp-instance that ran during a self update's install would hold the files the
+    # install replaces.
+    wanted = self_update.held(self_update.LOCK) if self_update.windows() else None
+    if wanted is not None:
+        print(
+            f"dp-instance {wanted} is being installed; run this again once "
+            f"{self_update.LOG}'s last line says it is installed.",
+            file=sys.stderr,
+        )
+        return EXIT_CODES[ERROR]
     components.no_interrupt()
     argv = sys.argv[1:] if argv is None else argv
     parser = _parser()
@@ -856,7 +870,11 @@ def main(argv: list[str] | None = None) -> int:
                 arguments.refused("argument --instance: not allowed with --step or --component")
             if not (arguments.instance or named):
                 arguments.refused("one of the arguments --step --component --instance is required")
-        if getattr(arguments, "approve_destroys", False) and not arguments.auto_approve:
+        if (
+            arguments.command == "apply"
+            and arguments.approve_destroys
+            and not arguments.auto_approve
+        ):
             arguments.refused(
                 "argument --approve-destroys: only allowed with argument --auto-approve"
             )
@@ -889,17 +907,18 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with interrupts_passed_on():
                 result = _dispatch(arguments, screen)
-        except Stop as stop:
+        except (Stop, KeyboardInterrupt, OSError) as error:
             screen.read()
+            if isinstance(error, OSError):
+                # The run's log keeps where it came from; the screen says what it was.
+                screen.save(traceback.format_exc())
+            stop = ended_by(error)
             result = Result.stopped(command, stop)
             screen.blank()
             screen.note(
                 stop.message,
                 {"failed": "bold red", "decision": "bold yellow"}.get(stop.status, "bold orange1"),
             )
-        except KeyboardInterrupt:
-            screen.read()
-            result = Result(command, ERROR, "Interrupted.")
         # The time the command and each of its parts took.
         result.detail.update(screen.total())
     finally:

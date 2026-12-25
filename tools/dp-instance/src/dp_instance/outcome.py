@@ -9,6 +9,7 @@ to renew ends in `error`, as a component's does, because the command did nothing
 
 from __future__ import annotations
 
+import errno
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -80,6 +81,14 @@ class Stop(Exception):
         return EXIT_CODES[self.ends]
 
 
+@dataclass(frozen=True)
+class SignIn:
+    """A sign-in a step ended on: the command that renews it, where one does; otherwise the
+    message says what to run, in order."""
+
+    command: str | None = None
+
+
 # The stop reason for wrong usage, such as a step that doesn't exist, which no preflight fixes.
 USAGE = "usage"
 
@@ -91,6 +100,19 @@ UNREAD = "newer-dp-instance"
 
 def failed(message: str) -> Stop:
     return Stop("failed", message)
+
+
+def ended_by(error: Stop | KeyboardInterrupt | OSError) -> Stop:
+    """The stop that an error ending a command comes to: its own, an interrupt's, or, for a file
+    the workstation refused, as a full disk does, one that says so."""
+    if isinstance(error, Stop):
+        return error
+    if isinstance(error, KeyboardInterrupt):
+        return Stop("failed", "Interrupted.", reason="interrupted")
+    file = f" {error.filename} couldn't be written." if error.filename else ""
+    if error.errno == errno.ENOSPC:
+        return failed(f"The disk is full.{file} Free some space, then run the command again.")
+    return failed(f"{error.strerror or error}{f': {error.filename}' if error.filename else ''}.")
 
 
 def naming(message: str, command: str | None) -> str:

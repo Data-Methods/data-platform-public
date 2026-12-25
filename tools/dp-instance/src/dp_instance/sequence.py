@@ -26,9 +26,9 @@ class Node:
     # Components its component depends on only when configured to, where the configuration
     # switches that off: an input from one of them is absent.
     absent: frozenset[str] = frozenset()
-    # Whether its apply publishes a Managed Repository's adoption state, so a pull request it
-    # reports is that repository's Adoption PR.
-    adoption: bool = False
+    # The role of the Managed Repository whose adoption state its apply publishes, so a pull
+    # request it reports is that repository's Adoption PR.
+    adoption: str | None = None
     # Whether the walk plans and applies its destroy instead of the step.
     destroy: bool = False
     # Whether that destroy is the Foundation's teardown, which alone destroys a Foundation step.
@@ -67,7 +67,7 @@ def order(
             declared.command,
             step,
             frozenset(key for key, enabled in declared.dependencies.items() if not enabled),
-            step.name in declared.adoption_steps,
+            declared.adoption_steps.get(step.name),
         )
         for repository in repositories
         for component in repository.components

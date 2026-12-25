@@ -4,11 +4,6 @@ Each repository's template source record names its template's repository, commit
 Version the upgrade that wrote it named; the Template Version is the stamp beside it, which a
 template at a source has none of. Every upgrade rewrites every record, so the records alone say
 where the instance stands.
-
-Records written before Platform 2026.11.0 are read with one more rule until every instance is on
-it: a release before it left a template it didn't change at its older version, so records naming
-a release whose published manifest is at schema 3 count as the newest such release that names
-each of their commits.
 """
 
 from __future__ import annotations
@@ -82,30 +77,6 @@ class Standing:
     published_as: str | None = None
 
 
-def _folded(held: Collection[Held], releases: Releases) -> set[str]:
-    """The Platform Versions the records count as; a record naming none is left out."""
-    named = [item for item in held if item.platform_version]
-    versions = {str(item.platform_version) for item in named}
-    if all(candidate_number(version) is not None for version in versions):
-        return versions
-    published = releases.published()
-    older = [
-        item
-        for item in named
-        if item.platform_version in published
-        and releases.document(str(item.platform_version)).get("schema_version") == 3
-    ]
-    if not older:
-        return versions
-    for version, document in releases.documents():
-        sources = document.get("sources")
-        if document.get("schema_version") == 3 and isinstance(sources, dict):
-            if all(sources.get(item.template) == item.commit for item in older):
-                kept = {str(item.platform_version) for item in named if item not in older}
-                return {*kept, version}
-    return versions
-
-
 def _published_as(at: str, held: Collection[Held], releases: Releases) -> str | None:
     """The release a candidate's records became, when its published manifest names each of their
     commits."""
@@ -125,7 +96,9 @@ def _published_as(at: str, held: Collection[Held], releases: Releases) -> str | 
 def standing(held: Collection[Held], releases: Releases) -> Standing:
     """Where the records stand: one Platform Version, or the oldest and the newest of an upgrade
     merged in part."""
-    versions = sorted(_folded(held, releases), key=version_key)
+    versions = sorted(
+        {str(item.platform_version) for item in held if item.platform_version}, key=version_key
+    )
     if not versions:
         return Standing(None)
     if len(versions) > 1:

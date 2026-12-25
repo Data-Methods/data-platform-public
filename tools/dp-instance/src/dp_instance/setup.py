@@ -123,7 +123,7 @@ def _listed(screen: Screen, found: Found) -> tuple[Named | None, str | None]:
     revision = MAIN if places.fetched_before(checkout) else None
     if revision is not None and not gitops.reaches(checkout, "HEAD", MAIN):
         name = gitops.repository_name(gitops.origin(checkout) or str(checkout))
-        screen.note(f"Your checkout of {name} is behind main; run git pull.", "orange1")
+        screen.note(f"Your checkout of {name} is behind main; run {gitops.UPDATE_MAIN}.", "orange1")
     # The checkout's own list counts too: `component init` lists a joining component there first.
     held: list[str | None] = [None] if (checkout / COMPONENTS).is_file() else []
     if revision is not None and gitops.show(checkout, revision, COMPONENTS) is not None:

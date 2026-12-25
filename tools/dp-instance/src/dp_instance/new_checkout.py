@@ -18,7 +18,8 @@ component and the template (`refuse_unkept`), at the target's Platform Version o
 since a migrate unit that already ran doesn't run backwards. The template then goes on top of that
 `main` (`on_kept`): the checkout's `main` is the repository's, and its next commit holds every path
 but `config/` from the template, the paths the template doesn't hold removed, and `config/` as the
-repository kept it.
+repository kept it. That commit, the baseline (`commit_kept`), carries the `KEPT_BASELINE` trailer,
+by which the component's preflight takes it and the commits after it as what `first-push` sends.
 """
 
 from __future__ import annotations
@@ -26,7 +27,8 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +53,9 @@ READ = "refs/dp-instance/kept"
 MISSING = re.compile(r"Repository not found|does not appear to be a git repository", re.IGNORECASE)
 # What GitHub answers over SSH for a key it doesn't know, and for one no repository grants.
 UNREGISTERED = re.compile(r"Permission denied \(publickey\)|Repository not found", re.IGNORECASE)
+# The trailer that marks the template's commit on a kept repository's `main` as its baseline, which
+# the engine's preflight takes, with the commits after it, as what `first-push` sends.
+KEPT_BASELINE = "Kept-Repository-Baseline"
 
 
 @dataclass(frozen=True)
@@ -176,11 +181,28 @@ def named(text: str, instance: str) -> str:
     return SAMPLE_KEY.sub(lambda match: forms[match.group(1)], text)
 
 
-def sample(screen: Screen, destination: Path, instance: str) -> None:
+def filled(path: Path, known: Mapping[str, str]) -> list[str]:
+    """Write each of ``known`` the JSON file at ``path`` has a field for; the fields written."""
+    document = json.loads(path.read_text(encoding="utf-8"))
+    fields = [name for name in known if name in document]
+    if fields:
+        document |= {name: known[name] for name in fields}
+        text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+        path.write_bytes(text.encode("utf-8"))
+    return fields
+
+
+def sample(
+    screen: Screen,
+    destination: Path,
+    instance: str,
+    known: Mapping[str, Mapping[str, str]] | None = None,
+) -> None:
     """Copy the template's sample configuration into each empty folder of the checkout's `config/`,
-    its names written from the instance's key."""
+    its names written from the instance's key, and in each file ``known`` names, the values the
+    instance has for its fields."""
     samples = destination / SAMPLE
-    copied = []
+    copied, written = [], []
     for folder in sorted(samples.iterdir()) if samples.is_dir() else ():
         config = destination / "config" / folder.name
         if folder.is_dir() and not (config.is_dir() and any(config.iterdir())):
@@ -188,9 +210,27 @@ def sample(screen: Screen, destination: Path, instance: str) -> None:
             for path in sorted(config.rglob("*.json")):
                 path.write_bytes(named(path.read_bytes().decode("utf-8"), instance).encode("utf-8"))
             copied.append(f"config/{folder.name}/")
+            for name, values in (known or {}).items():
+                path = config / name
+                if path.is_file() and (fields := filled(path, values)):
+                    written.append(f"config/{folder.name}/{name}: {', '.join(fields)}")
     screen.section(
         f"Configuration, copied from {SAMPLE}/:", [Text(f"- {folder}") for folder in copied]
     )
+    screen.section("Filled in from the instance:", [Text(f"- {line}") for line in written])
+
+
+@contextmanager
+def removed_on_failure(destination: Path) -> Iterator[None]:
+    """Remove the checkout this command made when what follows fails, so it can run again."""
+    try:
+        yield
+    except BaseException:
+        try:
+            gitops.remove(destination)
+        except OSError:
+            pass  # the next run names the folder that is in its way
+        raise
 
 
 def make(
@@ -214,7 +254,7 @@ def make(
         destination.mkdir(parents=True)
     except FileExistsError:
         raise failed(f"{destination} is there already; nothing was made.") from None
-    try:
+    with removed_on_failure(destination):
         with screen.busy(f"Fetching {found.template}"):
             try:
                 fetch(destination, found)
@@ -227,12 +267,6 @@ def make(
             check(destination)
         with screen.busy(f"Setting up {destination.name}"):
             set_up(destination, found)
-    except BaseException:
-        try:
-            gitops.remove(destination)
-        except OSError:
-            pass  # the next run names the folder that is in its way
-        raise
     screen.labelled("Checkout:", str(destination))
 
 
@@ -331,7 +365,25 @@ def on_kept(destination: Path, address: str) -> None:
     # `repo init` leaves `main` with no commit and nothing staged, so the next commit's tree is
     # the files here alone: the kept paths the template doesn't hold go.
     gitops.git("update-ref", "refs/heads/main", KEPT, cwd=destination)
-    gitops.git("branch", "--quiet", "--set-upstream-to=origin/main", "main", cwd=destination)
+    gitops.track_main(destination)
     shutil.rmtree(destination / "config", ignore_errors=True)
     if gitops.git("cat-file", "-e", f"{KEPT}:config", cwd=destination, check=False).ok:
         gitops.git("checkout", KEPT, "--", "config", cwd=destination)
+
+
+def commit_kept(destination: Path, message: str, platform_version: str) -> None:
+    """Commit everything in the new checkout on the kept `main` as its baseline, with ``message``
+    and the `KEPT_BASELINE` trailer naming ``platform_version``."""
+    gitops.git("add", "--all", cwd=destination)
+    gitops.git(
+        "commit",
+        "--quiet",
+        # A kept `main` already at the release changes nothing, and its baseline still marks where
+        # the instance's own commits start, for the preflight.
+        "--allow-empty",
+        "-m",
+        message,
+        "-m",
+        f"{KEPT_BASELINE}: {platform_version}",
+        cwd=destination,
+    )

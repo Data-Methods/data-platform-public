@@ -7,11 +7,11 @@ outputs the platform holds now, so a switched-off step that still has one publis
 While the pass runs, the screen is one live line; each step's `step` event and its record are
 written in the platform's order. Afterwards `plan`, the initial deployment and the
 apply's question show the same report (`Planning.report`): each step with changes, what its plan
-changes and its plan's file; each deferred deploy step; the steps counted by outcome; then the
-checks that didn't pass, those that block first, each with its count of items and its file, and a
-destroy's checks deferred with items not passed as things stand, each with the step it waits
-behind, so the outside work they need is known before the first destroy. A pull
-request's description holds the same lines without the files. Each check that ran writes its file
+changes and its plan's file; each deferred deploy step, under what the plan can't show of them; the
+steps counted by outcome; then the checks that didn't pass, those that block first, each with its
+count of items and its file, and a destroy's checks deferred with items not passed as things stand,
+each with the step it waits behind, so the outside work they need is known before the first
+destroy. A pull request's description holds the same lines without the files. Each check that ran writes its file
 in the run's `handoffs/`.
 """
 
@@ -20,12 +20,14 @@ from __future__ import annotations
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path, PureWindowsPath
 
 from rich.text import Text
 
-from .. import applied, components, declaration, handoffs, listing
+from .. import applied, clock, components, declaration, gitops, handoffs, listing, transient
 from ..components import Cli, Log, built
 from ..instance import enabled_components, listed_components, walked
 from ..listing import Component, Repository
@@ -53,13 +55,15 @@ from ..screen import (
 )
 from ..sequence import Node, order
 from ..session import Session
-from . import destroying
+from . import destroying, renewing
 from .destroying import destroyable
 from .graph import Graph, graph
 from .order import ordered
 from .plan_pass import (
     BLOCKED,
+    FLAGGED,
     HELD,
+    NOT_CHECKED,
     NOT_PASSED_BLOCKING,
     NOT_PASSED_NON_BLOCKING,
     NOT_USED,
@@ -68,7 +72,9 @@ from .plan_pass import (
     ending,
     named,
     plan_pass,
+    step_name,
     step_plan,
+    timed,
 )
 
 # What names the pass's time.
@@ -77,7 +83,11 @@ PART = "Plan"
 # that names none of them is listed as.
 DESTROYS = "These destroy or revoke:"
 CANT_SAY = "can't say which"
+# The heading over what the changes asked about only ask a person to confirm.
+CONFIRMS = "These change nothing and ask you to confirm:"
 READS_AT_ONCE = 4
+# How a person names a step, as the screen does.
+NAME_ONE = "Name one as component/step."
 
 
 class Planning:
@@ -133,6 +143,8 @@ class Planning:
         self._declared: dict[tuple[str, str], declaration.Declaration] | None = None
         # For a destroy: each step left standing that reads what it destroys, with the outputs.
         self.readers: dict[str, list[str]] = {}
+        # Whether a person interrupted the question at a sign-in to renew, which the apply takes.
+        self.interrupted = False
 
     def relative(self, path: Path) -> str:
         return self.session.relative(path)
@@ -283,10 +295,11 @@ class Planning:
         return self._outputs
 
     def node(self, name: str) -> Node:
-        """The step named `repository/component/step`, reading only its component's declaration,
-        or by its name alone when exactly one step of the instance has it, reading every one."""
-        parts = name.split("/")
-        if len(parts) != 3:
+        """The step named `component/step`, as the screen names it, or `repository/component/step`,
+        reading only its component's declaration; or by its name alone when exactly one step of
+        the instance has it, reading every one."""
+        *path, step = name.split("/")
+        if not path:
             declarations = self.declarations()
             matched = [node for node in self.steps(declarations) if node.step.name == name]
             if len(matched) == 1:
@@ -295,8 +308,8 @@ class Planning:
                 raise no_step(name)
             raise Stop(
                 "failed",
-                f"Several steps are named {name}: {', '.join(node.id for node in matched)}. Name "
-                "one as repository/component/step.",
+                f"Several steps are named {name}: "
+                f"{', '.join(step_name(0, node.id) for node in matched)}. {NAME_ONE}",
                 reason=USAGE,
                 steps=[node.id for node in matched],
             )
@@ -304,13 +317,13 @@ class Planning:
             (repository, component)
             for repository in self.repositories
             for component in repository.components
-            if len(parts) == 3 and (repository.key, component.key) == (parts[0], parts[1])
+            if path in ([component.key], [repository.key, component.key])
         ]
         for repository, component in holding:
             self.refuse_off(component.key)
             only = Repository(repository.key, (component,))
             nodes = order((only,), self.declarations((repository.key, component.key)))
-            found = next((node for node in nodes if node.id == name), None)
+            found = next((node for node in nodes if node.step.name == step), None)
             if found is not None:
                 return found
         raise no_step(name)
@@ -362,19 +375,63 @@ class Planning:
             self._running.pop(node.id, None)
         return ending(node, call, plan_file)
 
-    def run(self, planned: Graph) -> list[Planned]:
-        """Plan and record each step in the platform's order, then end the part; their endings."""
+    def run(self, planned: Graph, *, renewing: bool = False) -> list[Planned]:
+        """Plan and record each step in the platform's order, then end the part; their endings.
+
+        When ``renewing``, as an apply's opening plan is, the steps that ended on a sign-in to
+        renew are asked about first (`renewed`).
+        """
         self._total = len(planned.nodes)
-        block = Block("", self.footer)
-        block.doing = self.planning_now
 
         def work() -> list[Planned]:
             built([self.cli(node.repository, node.command) for node in planned.nodes])
             return plan_pass(planned, self.start, self.show)
 
-        found = self.screen.run_live(block, work)
+        found = self.screen.run_live(self.live(), work)
+        if renewing:
+            found = self.renewed(planned, found)
         self.close()
         return found
+
+    def live(self) -> Block:
+        """The pass's live line, naming what it plans."""
+        block = Block("", self.footer)
+        block.doing = self.planning_now
+        return block
+
+    def renewed(self, planned: Graph, found: list[Planned]) -> list[Planned]:
+        """At a terminal, while every step in error ended on a sign-in to renew, show those steps
+        and ask once whether to plan them again; their endings once nothing more is asked.
+
+        `r` plans those steps again with every step held behind one of them, taking every other
+        step's ending as it is; the new endings replace the old in the record. Ctrl-C at the
+        question is `q` that marks the run interrupted.
+        """
+        while True:
+            errors = [item for item in found if item.status == ERROR]
+            if not errors or not all(renewing.asks(self.screen, item.sign_in) for item in errors):
+                return found
+            for item in errors:
+                block = self.block(item)
+                renewing.say(block, item.message, item.sign_in)
+                self.screen.show(block)
+            answer = renewing.ask(
+                self.screen, self.record, [(item.id, item.message) for item in errors]
+            )
+            if answer != renewing.RETRIED:
+                self.interrupted = answer == renewing.INTERRUPTED
+                return found
+            again = {item.id for item in errors}
+            again |= {
+                item.id
+                for item in found
+                if item.status == HELD and (item.blocked or {}).get("on") in again
+            }
+            known = {item.id: item for item in found if item.id not in again}
+            self._shown -= len(again)
+            found = self.screen.run_live(
+                self.live(), plan_pass, planned, self.start, self.show, known
+            )
 
     def alone(self, node: Node) -> Planned:
         """Plan one step alone, as things stand, ignoring what the steps it depends on would do."""
@@ -382,7 +439,7 @@ class Planning:
         node = replace(node, place=1)
         block = Block("", self.footer)
         block.message = f"Planning {named(node)}"
-        found = self.screen.run_live(block, lambda: self.start(node))
+        found = self.screen.run_live(block, partial(timed, partial(self.start, node), 0.0))
         self.show(found)
         self.close()
         return found
@@ -506,12 +563,16 @@ class Planning:
                 lines.append(self.file_line(file))
         return lines
 
-    def report_lines(self, found: Sequence[Planned], *, posted: bool = False) -> list[Text]:
+    def report_lines(
+        self, found: Sequence[Planned], *, posted: bool = False, destroying: bool = False
+    ) -> list[Text]:
         """The plan as `plan`, the initial deployment and the apply's question show it, an empty
         line a gap: each step whose plan changes something, each deferred deploy step, the steps
-        counted by outcome, the checks that didn't pass, those that block first, then the checks a
-        destroy planned ahead of their turn (`waiting_lines`). ``posted``
-        is how a pull request's description holds it: no file of the run, nothing wrapped."""
+        counted by outcome, the checks that didn't pass, those that block first, those that flag a
+        fault, then the checks a
+        destroy planned ahead of their turn (`waiting_lines`). ``posted`` is how a pull request's
+        description holds it: no file of the run, nothing wrapped. ``destroying`` is a destroy
+        command's, whose every step destroys, so it doesn't warn that a deferred one may."""
         lines: list[Text] = []
         changes = planned_changes(found)
         if changes:
@@ -521,18 +582,23 @@ class Planning:
         deferred = deferred_steps(found)
         if deferred:
             lines += [Text(), Text(DEFERRED_STEPS)]
+            if not destroying:
+                by_flag = self.session.options.approve_destroys
+                lines += [Text(MAY_DESTROY), Text(APPROVED_IN_TURN if by_flag else ASKED_IN_TURN)]
         lines += [Text(f"- {named(item.node)}") for item in deferred]
         lines += [Text(), Text(PLAN_SUMMARY)]
         lines += [Text(line, style=style) for line, style in tallied(found)]
         lines += self.check_lines(BLOCKING_NOT_PASSED, blocking(found), posted=posted)
         lines += self.check_lines(REMAINING, remaining(found), posted=posted)
+        lines += self.check_lines(FLAGGED_BY_CHECKS, flagged(found), posted=posted)
         lines += self.waiting_lines(found, posted=posted)
         return lines
 
     def waiting_lines(self, found: Iterable[Planned], *, posted: bool = False) -> list[Text]:
         """Each deferred check a destroy planned ahead that has items not passed as things stand,
         or whose plan found none and says why: its name, its count of items or that reason, the
-        step it waits behind, and its file or the run log, unless ``posted``; a gap before each."""
+        step it waits behind, that its work waits until it stops the run, and its file or the run
+        log, unless ``posted``; a gap before each."""
         checks = [
             item
             for item in found
@@ -550,15 +616,16 @@ class Planning:
             else:
                 lines.append(Text(f"- {handoffs.counted(item)}"))
             lines.append(Text(f"- {item.waits}"))
+            lines.append(Text(f"- {KEEP_UNTIL_STOPPED}"))
             file = self.check_file(item)
             if file is not None and not posted:
                 lines.append(self.file_line(file))
         return lines
 
-    def report(self, found: Sequence[Planned]) -> None:
-        """Show the plan."""
+    def report(self, found: Sequence[Planned], *, destroying: bool = False) -> None:
+        """Show the plan, a destroy command's when ``destroying``."""
         self.screen.blank()
-        self.screen.lines(self.report_lines(found))
+        self.screen.lines(self.report_lines(found, destroying=destroying))
 
     def posted_report(self, found: Sequence[Planned]) -> str:
         """The plan as a pull request's description holds it."""
@@ -582,10 +649,14 @@ def refuse_requiring_off(
 
 
 def no_step(name: str) -> Stop:
-    """The usage error for a name that is no step's `repository/component/step`."""
-    return Stop(
-        "failed", f"No step is named {name}. Name one as repository/component/step.", reason=USAGE
-    )
+    """The usage error for a name that is no step's."""
+    return Stop("failed", f"No step is named {name}. {NAME_ONE}", reason=USAGE)
+
+
+# What Terraform writes where it runs when it can't save the state it changed.
+UNSAVED_STATE = "errored.tfstate"
+# How long after a run last wrote its log no Terraform of it still works, in seconds.
+IDLE_SECONDS = 24 * 3600
 
 
 def discard_saved(folder: Path) -> None:
@@ -599,15 +670,56 @@ def discard_saved(folder: Path) -> None:
             remove(path)
 
 
+def discard_plans(folder: Path) -> None:
+    """Remove, as a run ends, its saved plans and the copy each destroy was planned in."""
+    discard_saved(folder)
+    for copy in (folder / "plans").glob("*.destroy"):
+        _discard_copy(copy)
+
+
+def discard_left(runs: Path) -> None:
+    """Remove, as a run starts, what earlier ones cut off before they ended left: their saved plans,
+    and the copy a destroy was planned in once its run wrote nothing for a day, since another run's
+    Terraform may still work in one."""
+    for folder in runs.glob("*/"):
+        discard_saved(folder)
+        for copy in (folder / "plans").glob("*.destroy"):
+            written = max(
+                path.stat().st_mtime for path in (copy, folder / "log.txt") if path.exists()
+            )
+            _discard_copy(copy, idle=clock.now() - written >= IDLE_SECONDS)
+
+
+def _discard_copy(copy: Path, *, idle: bool = True) -> None:
+    """Remove the copy a destroy was planned in, when ``idle``; one that holds a state Terraform
+    couldn't save stays, and a line says how to push it, since nothing else holds what that destroy
+    changed."""
+    unsaved = next(copy.rglob(UNSAVED_STATE), None)
+    if unsaved is not None:
+        transient.say(
+            "Terraform was stopped before it saved the state a destroy changed. Push it: `terraform "
+            f'"-chdir={unsaved.parent.as_posix()}" state push {UNSAVED_STATE}`. Then remove {copy}.'
+        )
+    elif idle:
+        with suppress(OSError):
+            gitops.remove(copy)
+
+
 # The headings of the plan's report, and of the lists of checks a run ends with.
 CHANGE_DETAILS = "Step Change Details:"
 DEFERRED_STEPS = "Deferred Steps, planned in their turn:"
+MAY_DESTROY = "Deferred steps can destroy or replace things this plan can't show yet."
+ASKED_IN_TURN = "The apply asks about each destroy in its turn."
+APPROVED_IN_TURN = "--approve-destroys approves each destroy its step names, in its turn."
 PLAN_SUMMARY = "Plan Summary:"
 STOPPED_AT = "Stopped at a blocking check:"
 BLOCKING_NOT_PASSED = "Blocking checks not passed:"
 REMAINING = "Remaining items from non-blocking check failures:"
+FLAGGED_BY_CHECKS = "Flagged by checks, holding nothing back:"
 DEFERRED_NOT_PASSED = "Deferred checks, not passed as things stand, due in their turn:"
 READERS = "Left standing, these read what it destroys:"
+# The destroys before a deferred check may still need what it removes.
+KEEP_UNTIL_STOPPED = "keep until this check stops the run"
 
 
 def posted_words(text: str) -> list[str]:
@@ -636,12 +748,14 @@ def check_rows(
 
 
 def said_outcome(planned: Planned) -> str:
-    """How a step's event names its ending: a check switched off is `not used`, and one that
-    passed with an item waived `passed (waived)`."""
+    """How a step's event names its ending: a check switched off is `not used`, one that flags a
+    fault `flagged`, and one that passed with an item nothing checks `not checked`."""
     if planned.node.step.check and not planned.enabled:
         return NOT_USED
-    if planned.waived:
-        return "passed (waived)"
+    if planned.shown == FLAGGED:
+        return FLAGGED
+    if planned.unchecked:
+        return NOT_CHECKED
     return planned.status
 
 
@@ -655,15 +769,31 @@ def counted(number: int, one: str, many: str) -> str:
 def destroys(decision: dict) -> bool:
     """Whether a decision destroys or replaces anything.
 
-    A decision without counts that doesn't say it destroys nothing is treated as destroying, so
-    `--auto-approve` never covers it.
+    A decision without counts that doesn't say it destroys nothing, or that it only asks a person
+    to confirm something, is treated as destroying, so `--auto-approve` never covers it.
     """
     if decision.get("destroys") is True:
         return True
     counts = decision.get("counts")
     if counts is None:
-        return decision.get("destroys") is not False
+        return decision.get("destroys") is not False and decision.get("confirms") is not True
     return bool(counts.get("destroy") or counts.get("replace"))
+
+
+def confirms(decision: dict) -> bool:
+    """Whether a decision changes nothing and only asks a person to confirm something, which no
+    flag and no earlier yes answers."""
+    return decision.get("confirms") is True and not destroys(decision)
+
+
+def confirmations(found: Iterable[Planned]) -> list[tuple[str, str]]:
+    """What the steps' decisions ask a person to confirm, beside its step."""
+    return [
+        (named(item.node), str(decision.get("summary")))
+        for item in found
+        for decision in item.decisions
+        if confirms(decision)
+    ]
 
 
 def destroyed(found: Iterable[Planned]) -> list[tuple[str, str]]:
@@ -681,24 +811,27 @@ def destroyed(found: Iterable[Planned]) -> list[tuple[str, str]]:
 
 
 def failures(errors: Sequence[Planned]) -> str:
-    """Each step in error and why, a sentence each."""
-    return " ".join(
-        f"{named(item.node)} failed: {(item.message or 'it said nothing').rstrip('.')}."
-        for item in errors
-    )
+    """Why the steps in error failed, a sentence for each reason, which names every step it
+    stopped."""
+    reasons: dict[str, list[str]] = {}
+    for item in errors:
+        reason = (item.message or "it said nothing").rstrip(".")
+        reasons.setdefault(reason, []).append(named(item.node))
+    return " ".join(f"{', '.join(steps)} failed: {reason}." for reason, steps in reasons.items())
 
 
 def in_log(log: str) -> str:
-    """Where a failed step's tool's own error is, which the screen never quotes."""
-    return f"The tool's own error is in {log}."
+    """Where what a failed step printed is. A tool's own error may not be there: the engine
+    keeps back output that could hold a secret."""
+    return f"What the step printed is in {log}."
 
 
 def checks_said(found: Sequence[Planned]) -> list[str]:
-    """The checks that didn't pass, counted as the summary counts them, as in `2 checks not
-    passed, blocking`."""
+    """The checks that didn't pass and those that flag a fault, counted as the summary counts
+    them, as in `2 checks not passed, blocking`."""
     return [
         f"{counted(number, 'check', 'checks')} {words}"
-        for words in (NOT_PASSED_BLOCKING, NOT_PASSED_NON_BLOCKING)
+        for words in (NOT_PASSED_BLOCKING, NOT_PASSED_NON_BLOCKING, FLAGGED)
         if (number := sum(item.shown == words for item in found))
     ]
 
@@ -739,6 +872,8 @@ OUTCOMES = (
     HELD,
     NO_CHANGES,
     PASSED,
+    NOT_CHECKED,
+    FLAGGED,
     NOT_PASSED_BLOCKING,
     NOT_PASSED_NON_BLOCKING,
     NOT_USED,
@@ -823,6 +958,11 @@ def remaining(found: Iterable[Planned]) -> list[Planned]:
     return [item for item in found if item.shown == NOT_PASSED_NON_BLOCKING]
 
 
+def flagged(found: Iterable[Planned]) -> list[Planned]:
+    """The checks that passed and flag a fault."""
+    return [item for item in found if item.shown == FLAGGED]
+
+
 # How a run ends -----------------------------------------------------------------------------
 
 
@@ -838,11 +978,14 @@ class Ending:
 
 def planned_ending(found: Sequence[Planned], log: str, of: str = "") -> Ending:
     """How a plan ends: in error naming each step in error and ``log``, the run's log; with
-    changes naming what it leaves; or with no changes, in the steps ``of`` one component when
+    changes naming what it leaves and, with a step deferred, what it can't show; or with no changes, in the steps ``of`` one component when
     it planned no other's."""
     errors = [item for item in found if item.status == ERROR]
     if errors:
-        command = next((item.sign_in for item in errors if item.sign_in), None)
+        command = next(
+            (item.sign_in.command for item in errors if item.sign_in and item.sign_in.command),
+            None,
+        )
         return Ending(
             ERROR,
             naming(f"{failures(errors)} {in_log(log)}", command),
@@ -851,7 +994,8 @@ def planned_ending(found: Sequence[Planned], log: str, of: str = "") -> Ending:
         )
     left = tuple(outstanding for item in found if (outstanding := item.left()) is not None)
     if left:
-        return Ending(CHANGES, left_said(found), left)
+        unseen = f" {MAY_DESTROY} {ASKED_IN_TURN}" if deferred_steps(found) else ""
+        return Ending(CHANGES, f"{left_said(found)}{unseen}", left)
     said = [f"No changes in {counted(len(found), 'step', 'steps')}{of}", *checks_said(found)]
     return Ending(NO_CHANGES, f"{'; '.join(said)}.")
 

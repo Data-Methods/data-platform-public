@@ -16,10 +16,13 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .outcome import failed
+from .outcome import Stop, failed
 
 # Git configuration for every tool dp-instance starts, as (key, value) pairs.
 _git_configuration: tuple[tuple[str, str], ...] = ()
+
+# The Windows error code of a program it refuses to start: access denied.
+ACCESS_DENIED = 5
 
 # How many component processes plan steps at once, in the plan pass.
 STEPS_AT_ONCE = 6
@@ -55,6 +58,22 @@ def executable(name: str) -> str:
     if found is None:
         raise failed(f"{name} was not found on PATH. Install it, then run the command again.")
     return found
+
+
+def blocked(program: str) -> str:
+    """What a message says once Windows has refused to start ``program``."""
+    return (
+        f"Windows refused to start {program}; a security rule on this machine may be blocking it. See "
+        '"When Windows Blocks A Program" in dp-instance\'s README'
+    )
+
+
+def not_started(error: OSError, program: str) -> str:
+    """Why ``program`` couldn't start, from the error its start raised."""
+    reason = error.strerror or str(error)
+    if getattr(error, "winerror", None) != ACCESS_DENIED:
+        return reason
+    return f"{reason.rstrip('.')}. {blocked(program)}"
 
 
 def _az_command(*arguments: str) -> list[str]:
@@ -106,9 +125,10 @@ def output(
     name: str, *arguments: str, cwd: Path | None = None, input: bytes | None = None
 ) -> bytes | None:
     """Run one tool to completion and return its stdout as exact bytes, or None if it fails."""
+    argv = _command(name, *arguments)
     try:
         process = subprocess.run(
-            _command(name, *arguments),
+            argv,
             cwd=cwd,
             input=input,
             capture_output=True,
@@ -116,8 +136,17 @@ def output(
             stdin=None if input is not None else subprocess.DEVNULL,
         )
     except OSError as error:
-        raise failed(f"{name} could not start: {error.strerror or error}.") from None
+        raise failed(f"{name} could not start: {not_started(error, argv[0])}.") from None
     return process.stdout if process.returncode == 0 else None
+
+
+def timed_out(name: str, *arguments: str, timeout: float) -> Stop:
+    """The stop of a tool that ran longer than ``timeout`` seconds. The Azure CLI does so on a
+    busy computer."""
+    said = f"{' '.join((name, *arguments[:2]))} didn't finish within {timeout:g} seconds."
+    if name == "az":
+        said += " Close what keeps this computer busy, then run the command again."
+    return failed(said)
 
 
 def run(
@@ -130,9 +159,10 @@ def run(
 ) -> Completed:
     """Run one tool to completion and return its output, stopping the command on a failure
     when ``check`` is set."""
+    argv = _command(name, *arguments)
     try:
         process = subprocess.run(
-            _command(name, *arguments),
+            argv,
             cwd=cwd,
             input=input,
             capture_output=True,
@@ -144,11 +174,10 @@ def run(
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        raise failed(
-            f"{' '.join((name, *arguments[:2]))} didn't finish within {timeout:g} seconds."
-        ) from None
+        assert timeout is not None
+        raise timed_out(name, *arguments, timeout=timeout) from None
     except OSError as error:
-        raise failed(f"{name} could not start: {error.strerror or error}.") from None
+        raise failed(f"{name} could not start: {not_started(error, argv[0])}.") from None
     completed = Completed(process.returncode, process.stdout, process.stderr)
     if check and not completed.ok:
         words = " ".join((name, *arguments[:2]))

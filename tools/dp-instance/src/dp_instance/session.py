@@ -17,7 +17,7 @@ from pathlib import Path
 from . import applied, clock, components, github, gitops, listing, lock, places, template_access
 from .instance import Instance, state_folder
 from .manifest import Releases
-from .outcome import Stop, failed
+from .outcome import Stop, ended_by, failed
 from .record import Record, now
 from .screen import Screen
 from .shared import CONTAINER, Shared
@@ -167,19 +167,13 @@ class Session:
 
     @contextmanager
     def recorded(self) -> Iterator[None]:
-        """Keep a stop or an interrupt inside it in the run's record, with its result."""
+        """Keep what ends the command inside it, a stop, an interrupt or a file the workstation
+        refuses, in the run's record, with its result."""
         try:
             yield
-        except (Stop, KeyboardInterrupt) as ended:
-            kept = self._kept
-            if kept is not None and kept.status == "running":
-                said = (
-                    ended
-                    if isinstance(ended, Stop)
-                    else Stop("failed", "Interrupted.", reason="interrupted")
-                )
-                kept.result(said.ends, said.message)
-                kept.stop(said.status, said.detail.get("reason", said.status), said.message)
+        except (Stop, KeyboardInterrupt, OSError) as error:
+            if self._kept is not None:
+                self._kept.cut(ended_by(error))
             raise
 
     def beside_lock(self, *, asked: bool) -> None:
@@ -251,16 +245,21 @@ class Session:
         if self.lock is not None:
             self.lock.say(platform)
 
+    def own_set(self, kind: str) -> str:
+        """A set of copies of this kind that no other command holds, held until the command ends."""
+        return self._held.enter_context(places.own_set(self.instance, kind))
+
     def mains(
         self, kind: str = places.APPLY, run: str | None = None
     ) -> tuple[dict[str, str], dict[str, Path]]:
         """Each repository's `main` on GitHub and its copy (`places.mains`); the header names each
         checkout behind it, whose files a person reads."""
-        commits, copies = places.mains(self.instance, kind, run)
-        for key in _kept(self.instance, commits, copies):
-            commits[key] = places.at_checkout(self.instance.components[key], copies[key])
+        with places.git_works(self.instance, kind):
+            commits, copies = places.mains(self.instance, kind, run)
+            for key in _kept(self.instance, commits, copies):
+                commits[key] = places.at_checkout(self.instance.components[key], copies[key])
         self.screen.stale = [
-            f"Your checkout of {name} is behind main; run git pull."
+            f"Your checkout of {name} is behind main; run {gitops.UPDATE_MAIN}."
             for name in places.behind(self.instance, commits)
         ]
         return commits, copies

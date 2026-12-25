@@ -7,15 +7,17 @@ something, and counts them. `--auto-approve`
 covers only changes that destroy nothing; each destroy or replacement still asks a person at a
 terminal, unless `--approve-destroys` is given too, which covers each one the plan names: those are
 shown, and the run's record lists them as each step applies. A destroy that names nothing always
-asks. Without a terminal, a change not covered ends the apply before anything applies, exit 2,
-naming the command to run next. Ctrl-C at a question stops the apply, exit 2, as a "no" does.
+asks, as does a step that only asks a person to confirm something. Without a terminal, a change
+not covered ends the apply before anything applies, exit 2, naming the command to run next. Ctrl-C
+at a question stops the apply, exit 2, as a "no" does.
 
 The steps then go in the platform's order, where "depends on" means the graph's edges alone. A
 deferred or blocked step, or one that depends on a step whose apply said `defer`, is planned
 again in its turn. The opening yes, as `--auto-approve` does, covers a change so planned that
-destroys nothing (`settings.ASK_AGAIN_FOR_DEFERRED_STEPS`); one that destroys or replaces is
-asked about again. A step that says `hold`, or is still deferred in its turn, holds back the
-steps that depend on it while everything else applies, and the apply ends exit 2; at a terminal,
+destroys nothing; one that destroys, replaces or asks a person to confirm something is asked about
+again. A step that says `hold`, or is still deferred in
+its turn, holds back the steps that depend on it while everything else applies, and the apply ends
+exit 2; at a terminal,
 without `--auto-approve`, a check that blocks and didn't pass shows its count of items and its
 file and offers `r` to run it again once that work is done. One that is its component's last step
 holds no step back, so the walk goes past it, offers `r` once everything else has had its turn,
@@ -34,6 +36,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 from rich.text import Text
@@ -47,17 +50,22 @@ from ..outcome import (
     DEFERRED,
     ERROR,
     NO_CHANGES,
+    QUESTION,
     Left,
+    SignIn,
     Stop,
+    ended_by,
     naming,
 )
 from ..screen import WAITING_ON, Block, grouped
 from ..sequence import Node
+from . import renewing
 from .graph import Graph
 from .plan_pass import (
     BLOCKED,
     DEFER,
     DEPENDENTS,
+    DIGEST,
     HOLD,
     PASSED,
     Planned,
@@ -68,7 +76,9 @@ from .plan_pass import (
 )
 from .planning import (
     BLOCKING_NOT_PASSED,
+    CONFIRMS,
     DESTROYS,
+    FLAGGED_BY_CHECKS,
     READERS,
     REMAINING,
     STOPPED_AT,
@@ -77,24 +87,23 @@ from .planning import (
     asked,
     blocking,
     check_rows,
+    confirmations,
+    confirms,
     destroyed,
     destroys,
     failures,
+    flagged,
     in_log,
     opening_question,
     planned_changes,
     remaining,
     said_outcome,
 )
-from .settings import (
-    APPLY_WITH_BLOCKED_STEPS,
-    ASK_AGAIN_FOR_DEFERRED_STEPS,
-    NOTHING,
-    ONLY_IF_DESTROYING,
-)
 
 PART = "Apply"
 APPLIED = "applied"
+# What a stop before anything applies says was done.
+NOTHING_APPLIED = "Nothing was applied"
 # How a step's apply ends before the step finishes: a decision nobody approved, or running work.
 DECIDING = "deciding"
 WAITING = "waiting"
@@ -113,10 +122,9 @@ STALE = (
 BEFORE = [("y", "apply"), ("n", "apply nothing")]
 DESTROY = [("y", "destroy"), ("n", "destroy nothing")]
 IN_TURN = [("y", "apply"), ("n", "stop here")]
-# The answers at a check that blocks and didn't pass, at a terminal.
-RETRY = [("r", "retry"), ("q", "stop")]
-# What replaces those answers once `r` is pressed, so the screen reads as what happened.
-RETRYING = "retrying..."
+# The answers at a check that blocks and didn't pass, at a terminal, as at a sign-in to renew.
+RETRY = renewing.RETRY
+RETRYING = renewing.RETRYING
 # Below the opening plan's destroys that `--approve-destroys` lets through.
 APPROVED_BY_FLAG = "Approved by --approve-destroys."
 # The run record's list of the destroys `--approve-destroys` let through, a step each.
@@ -129,8 +137,9 @@ def stale(message: str | None) -> bool:
 
 
 def covered(decision: dict) -> bool:
-    """Whether `--auto-approve` covers a decision: it destroys nothing."""
-    return not destroys(decision)
+    """Whether `--auto-approve` covers a decision: it destroys nothing and asks a person to
+    confirm nothing."""
+    return not destroys(decision) and not confirms(decision)
 
 
 def named_destroys(decision: dict) -> bool:
@@ -160,8 +169,8 @@ def why(block: Block, *lines: str, style: str = "orange1") -> None:
 class Applied:
     """How a deploy step's apply ended, and what that means for the steps that depend on it.
 
-    Before the step finishes it can end `deciding`, on a decision nobody approved, or `waiting`,
-    on running work.
+    Before the step finishes it can end `deciding`, on a decision nobody approved, `waiting`, on
+    running work, or `interrupted`, when an interrupt cut it off.
     """
 
     status: str
@@ -170,7 +179,7 @@ class Applied:
     message: str | None = None
     decision: dict | None = None
     waiting: dict = field(default_factory=dict)
-    sign_in: str | None = None
+    sign_in: SignIn | None = None
     seconds: float = 0.0
     # Each pull request's URL its apply reported, and the last state reported.
     pull_requests: dict[str, str | None] = field(default_factory=dict)
@@ -188,9 +197,9 @@ def reported(call: Call) -> dict[str, str | None]:
 def applied(node: Node, call: Call) -> Applied:
     """How a step's `apply --step` ended.
 
-    A sign-in to renew is an error naming its command, as is a status this dp-instance doesn't
-    read, `deferred` among them: each step is planned again in its turn, so its apply waits on
-    nothing.
+    A sign-in to renew is an error that keeps the sign-in. So is a status this dp-instance
+    doesn't read, `deferred` among them: each step is planned again in its turn, so its apply
+    waits on nothing.
     """
     ended = _applied(node, call)
     ended.pull_requests = reported(call)
@@ -220,10 +229,8 @@ def _applied(node: Node, call: Call) -> Applied:
         message = event.get("message") if status == ERROR else None
         return Applied(status, dependents, event.get("summary"), message, seconds=call.seconds)
     result = call.result or {}
-    if call.waiting.get("command"):
-        return Applied(
-            ERROR, message=call.message, sign_in=call.waiting["command"], seconds=call.seconds
-        )
+    if call.sign_in is not None:
+        return Applied(ERROR, message=call.message, sign_in=call.sign_in, seconds=call.seconds)
     if call.status == CHANGES and isinstance(result.get("decision"), dict):
         # The component's message says how to approve in its own terms; dp-instance asks its way.
         decision = result["decision"]
@@ -237,6 +244,13 @@ def _applied(node: Node, call: Call) -> Applied:
         else f"its apply ended without saying how: {call.message}"
     )
     return Applied(ERROR, message=said, seconds=call.seconds)
+
+
+def interrupted(stopped: Ending, steps: Sequence[str]) -> Ending:
+    """An ending in error at a sign-in to renew whose question was interrupted: it says the same,
+    but ends as an interrupted question does, leaving each step's question unanswered."""
+    left = tuple(Left(step, QUESTION, "its sign-in wasn't renewed") for step in steps)
+    return Ending(CHANGES, stopped.message, left, {**stopped.detail, "reason": INTERRUPTED})
 
 
 class Applying:
@@ -255,6 +269,11 @@ class Applying:
         before_applying: Callable[[], None] | None = None,
         deregistering: Collection[str] | None = None,
         destroying: bool = False,
+        ahead: Sequence[Planned] = (),
+        approved: Collection[str] = (),
+        by_flag: Collection[str] = (),
+        continued: bool = False,
+        nothing: str = NOTHING_APPLIED,
     ):
         self.planning = planning
         self.session = planning.session
@@ -269,16 +288,29 @@ class Applying:
         # The command a stop names to run next.
         self.command = command
         self.auto = auto_approve
-        # `--approve-destroys` counts only with `--auto-approve`, as the command line requires.
+        # An apply's `--approve-destroys` counts only with `--auto-approve`, as its command line
+        # requires; a destroy's says both.
         self.destroys_approved = auto_approve and approve_destroys
         # The digests of the approved decisions, those of them that destroy and that the flag
         # approved, which the run's record lists, and whether a person answered yes to the
         # opening question, which covers a later change that destroys nothing.
-        self.approved: set[str] = set()
-        self.by_flag: set[str] = set()
+        self.approved: set[str] = set(approved)
+        self.by_flag: set[str] = set(by_flag)
         self.said_yes = False
-        # Whether a person interrupted a question, which stops the apply as a "no" does.
-        self.interrupted = False
+        # The steps a later walk destroys, planned now only to be shown and asked about with the
+        # rest: a yes approves each decision, which that walk takes only if its own plan matches.
+        self.ahead = tuple(ahead)
+        # Whether this walk carries on one before it, whose opening question then covered this
+        # walk's deferred steps only where their plans match.
+        self.continued = continued
+        # What a stop before this walk applies anything says was done.
+        self.nothing = nothing
+        # Whether a person interrupted a question, which stops the apply as a "no" does, the
+        # opening plan's question at a sign-in to renew included.
+        self.interrupted = planning.interrupted
+        # The step whose apply ended last and how, until the walk has taken it as done, so an
+        # interrupt meanwhile still says what became of it.
+        self.unsettled: tuple[Node, Applied] | None = None
         # The steps that applied, and those whose apply said `defer`: what a deferring step
         # applied changes what its dependents' opening plans read, so they are planned again.
         self.applied: set[str] = set()
@@ -286,6 +318,8 @@ class Applying:
         # The steps that hold back what depends on them, and each step held back, by what.
         self.blocking: set[str] = set()
         self.held: dict[str, str] = {}
+        # The steps whose turn is over.
+        self.turned: set[str] = set()
         self.finish = finish
         # Whether each component's applied commit is recorded once its last step is done, and
         # what runs after a step's apply that the walk goes on from.
@@ -318,29 +352,28 @@ class Applying:
     # The question -----------------------------------------------------------------------
 
     def by_flag_covers(self, decision: dict) -> bool:
-        """Whether `--approve-destroys` lets a destroy through: given with `--auto-approve`, and
-        the decision names what it destroys."""
+        """Whether `--approve-destroys` lets a destroy through: the decision names what it
+        destroys."""
         return self.destroys_approved and named_destroys(decision)
 
     def covers(self, decision: dict) -> bool:
-        """Whether a decision is approved without a question: it destroys nothing, and
-        `--auto-approve` or the opening yes covers it, or `--approve-destroys` covers it."""
-        return ((self.auto or self.said_yes) and covered(decision)) or self.by_flag_covers(decision)
-
-    def covers_in_turn(self, decision: dict) -> bool:
-        """Whether a decision of a plan made in its turn is approved without a question: it
-        destroys nothing, and `--auto-approve` covers it, or the opening yes as
-        `settings.ASK_AGAIN_FOR_DEFERRED_STEPS` says; or `--approve-destroys` covers it."""
-        opening = self.said_yes and ASK_AGAIN_FOR_DEFERRED_STEPS == ONLY_IF_DESTROYING
-        return ((self.auto or opening) and covered(decision)) or self.by_flag_covers(decision)
+        """Whether a decision is approved without a question: it is one already approved, or it
+        destroys nothing and `--auto-approve` or the opening yes covers it, or
+        `--approve-destroys` covers it."""
+        return (
+            str(decision.get(DIGEST)) in self.approved
+            or ((self.auto or self.said_yes) and covered(decision))
+            or self.by_flag_covers(decision)
+        )
 
     def shown(self) -> list[Planned]:
-        """What the question shows: each step with changes, those that destroy first, then each
-        deferred step."""
-        changed = [item for item in self.opening.values() if item.status == CHANGES]
-        first = [item for item in changed if any(destroys(decision) for decision in item.decisions)]
+        """What the question shows: each step with changes, those that need a person first, then
+        each deferred step."""
+        found = [*self.opening.values(), *self.ahead]
+        changed = [item for item in found if item.status == CHANGES]
+        first = [item for item in changed if not all(map(covered, item.decisions))]
         rest = [item for item in changed if item not in first]
-        deferred = [item for item in self.opening.values() if item.status == DEFERRED]
+        deferred = [item for item in found if item.status == DEFERRED]
         return [*first, *rest, *deferred]
 
     def ask(
@@ -351,8 +384,8 @@ class Applying:
         opening: bool = False,
         show: bool = False,
     ) -> bool:
-        """Ask whether to apply the steps' changes, listing what they destroy, replace or revoke;
-        whether the answer is yes.
+        """Ask whether to apply the steps' changes, listing what they destroy, replace or revoke
+        and what they ask a person to confirm; whether the answer is yes.
 
         The opening question counts the steps the plan's report lists above it; any other is
         about one step, which it shows first when ``show``, as the report didn't. Ctrl-C at the
@@ -367,8 +400,13 @@ class Applying:
             (planned,) = steps
             if show:
                 self.show_change(planned)
-            said = f"Apply {named(planned.node)}'s change?"
+            if any(confirms(decision) for decision in planned.decisions):
+                said = f"Confirm {named(planned.node)}?"
+                choices = [("y", "confirm"), *choices[1:]]
+            else:
+                said = f"Apply {named(planned.node)}'s change?"
         self.show_destroys(steps)
+        self.screen.section(CONFIRMS, grouped(confirmations(steps)), "bold yellow")
         if opening and self.destroying:
             self.screen.section(READERS, self.reader_lines())
         try:
@@ -403,12 +441,15 @@ class Applying:
         """The sentence naming the command to run next at a stop that needs a person."""
         if self.auto:
             return f"Run `{self.command}` at a terminal."
-        return f"Run `{self.command}` at a terminal, or `{self.command} --auto-approve`."
+        flag = "--approve-destroys" if self.destroying else "--auto-approve"
+        return f"Run `{self.command}` at a terminal, or `{self.command} {flag}`."
 
-    def unattended(self) -> str:
-        """Why a change shown stops an apply without a terminal."""
+    def unattended(self, uncovered: Sequence[dict]) -> str:
+        """Why a change shown, its decisions ``uncovered``, stops an apply without a terminal."""
         if not self.auto:
             return "the changes shown need approval"
+        if not any(map(destroys, uncovered)):
+            return "a step shown asks a person to confirm something"
         if self.destroys_approved:
             return "a change shown destroys something it doesn't name"
         return "a change shown destroys or replaces"
@@ -426,8 +467,11 @@ class Applying:
             decision for planned in planned_changes(shown) for decision in planned.decisions
         ]
         uncovered = [decision for decision in decisions if not self.covers(decision)]
-        # A deferred step's plan is made in its turn, which only a yes or `--auto-approve` covers.
-        waiting = not self.auto and any(item.status == DEFERRED for item in shown)
+        # A deferred step's plan is made in its turn, which only a yes or `--auto-approve` covers;
+        # after an earlier walk's yes, only a plan that matches what it approved.
+        waiting = (
+            not self.auto and not self.continued and any(item.status == DEFERRED for item in shown)
+        )
         if (uncovered or waiting) and self.screen.interactive:
             if self.auto:
                 for planned in planned_changes(shown):
@@ -436,7 +480,7 @@ class Applying:
                     if not self.ask([planned], BEFORE):
                         return self.declined(shown)
             elif self.ask(
-                asked(self.opening.values()),
+                asked([*self.opening.values(), *self.ahead]),
                 DESTROY if self.destroying else BEFORE,
                 opening=True,
             ):
@@ -445,7 +489,7 @@ class Applying:
                 return self.declined(shown)
         elif uncovered or waiting:
             left = [self.left_of(item) for item in shown]
-            said = f"Nothing was applied: {self.unattended()}. {self.run_next()}"
+            said = f"{self.nothing}: {self.unattended(uncovered)}. {self.run_next()}"
             return Ending(CHANGES, said, tuple(left))
         self.approved |= {str(decision.get("digest")) for decision in decisions}
         self.approve_by_flag(
@@ -478,30 +522,37 @@ class Applying:
         self.screen.note(APPROVED_BY_FLAG, "bold yellow")
 
     def opening_error(self) -> Ending | None:
-        """How the apply ends when the opening plan has errors, naming the first."""
-        errors = [item for item in self.opening.values() if item.status == ERROR]
+        """How the apply ends when the opening plan has errors, naming the first, the plans
+        shown only for a later walk included, since that walk's question rests on them; at a
+        sign-in to renew whose question was interrupted, as `interrupted` says."""
+        errors = [item for item in (*self.opening.values(), *self.ahead) if item.status == ERROR]
         if not errors:
             return None
-        command = next((item.sign_in for item in errors if item.sign_in), None)
-        return Ending(
+        command = next(
+            (item.sign_in.command for item in errors if item.sign_in and item.sign_in.command),
+            None,
+        )
+        stopped = Ending(
             ERROR,
-            naming(f"{failures(errors)} Nothing was applied. {in_log(self.log)}", command),
+            naming(f"{failures(errors)} {self.nothing}. {in_log(self.log)}", command),
             (),
             {"errors": [{"entry": item.id, "message": item.message} for item in errors]},
         )
+        if self.interrupted:
+            return interrupted(stopped, [item.id for item in errors])
+        return stopped
 
     def refuse_blocked(self) -> Ending | None:
-        """Under `settings.APPLY_WITH_BLOCKED_STEPS` `nothing`, how an apply ends whose opening
-        plan has a blocked step: it applies nothing, naming the check the first is behind; None
-        otherwise."""
+        """How an apply ends whose opening plan has a blocked step: it applies nothing, naming the
+        check the first is behind; None without one."""
         blocked = [item for item in self.opening.values() if item.status == BLOCKED]
-        if APPLY_WITH_BLOCKED_STEPS != NOTHING or not blocked:
+        if not blocked:
             return None
         steps = "1 step is" if len(blocked) == 1 else f"{len(blocked)} steps are"
         left = tuple(found for item in self.opening.values() if (found := item.left()) is not None)
         return Ending(
             CHANGES,
-            f"Nothing was applied: {steps} blocked behind blocking checks that didn't pass.",
+            f"{self.nothing}: {steps} blocked behind blocking checks that didn't pass.",
             left,
             {"stopped_at": (blocked[0].blocked or {}).get("on")},
         )
@@ -509,9 +560,9 @@ class Applying:
     def declined(self, shown: list[Planned]) -> Ending:
         left = tuple(self.left_of(item) for item in shown)
         if self.interrupted:
-            said = f"Nothing was applied: interrupted at the question. {self.asked_again()}"
+            said = f"{self.nothing}: interrupted at the question. {self.asked_again()}"
             return Ending(CHANGES, said, left, {"reason": INTERRUPTED})
-        return Ending(CHANGES, "Nothing was applied: the changes weren't approved.", left)
+        return Ending(CHANGES, f"{self.nothing}: the changes weren't approved.", left)
 
     def asked_again(self) -> str:
         """The sentence naming the command to run next after an interrupted question."""
@@ -524,7 +575,7 @@ class Applying:
         its turn; how the apply ends. An error in the opening plan applies nothing."""
         stopped = self.opening_error()
         if stopped is None:
-            self.planning.report(list(self.opening.values()))
+            self.planning.report([*self.opening.values(), *self.ahead], destroying=self.destroying)
             self.reported = True
             stopped = self.refuse_blocked() or self.question()
         if stopped is not None:
@@ -536,17 +587,37 @@ class Applying:
             self.screen.begin(PART)
         try:
             stopped = self.turns()
-        except Stop as stop:
+        except (Stop, OSError) as error:
+            stop = ended_by(error)
             reason = {"reason": stop.detail["reason"]} if stop.detail.get("reason") else {}
             stopped = Ending(ERROR, stop.message, detail=reason)
         except KeyboardInterrupt:
-            stopped = Ending(ERROR, "Interrupted.", detail={"reason": INTERRUPTED})
+            stopped = self.cut_off()
         ending = self.completed() if stopped is None else stopped
         if self.interrupted:
             # Whatever the question it interrupted, the run's record says why it stopped, and
             # nothing more is started.
             ending.detail["reason"] = INTERRUPTED
         return self.ended(ending)
+
+    def cut_off(self) -> Ending:
+        """How the apply ends at an interrupt: when it came as a step applied, what became of that
+        step, which finishes what it started first."""
+        if self.unsettled is None:
+            return Ending(ERROR, "Interrupted.", detail={"reason": INTERRUPTED})
+        node, ended = self.unsettled
+        if ended.status == ERROR:
+            stopped = self.error(node, ended.message, ended.sign_in)
+            stopped.message = f"Interrupted. {stopped.message}"
+            stopped.detail["reason"] = INTERRUPTED
+            return stopped
+        finished = ended.status in (APPLIED, NO_CHANGES)
+        said = f"after {named(node)} applied" if finished else f"while {named(node)} applied"
+        return Ending(
+            ERROR,
+            f"Interrupted {said}. Nothing after it was applied. Run `{self.command}` to go on.",
+            detail={"reason": INTERRUPTED},
+        )
 
     def turns(self) -> Ending | None:
         """Each step's turn; how the apply ends when one of them ends it."""
@@ -558,6 +629,7 @@ class Applying:
                 stopped = self.mark(node)
             if stopped is not None:
                 return stopped
+            self.turned.add(node.id)
         return self.offer_again()
 
     def ends_component(self, node: Node) -> bool:
@@ -615,29 +687,23 @@ class Applying:
         if opening.status == PASSED and not self.depends_applied(node):
             return None
         found = self.run_check(node)
-        while found.blocks and not self.ends_component(node):
-            answer = self.retry()
-            if answer == "q":
-                said = f"Stopped at {named(node)}, which didn't pass"
+        while True:
+            if found.status == ERROR:
+                stopped = self.renew(node, found.message, found.sign_in)
+                if stopped is not None:
+                    return stopped
+                found = self.run_check(node, again=True)
+                continue
+            if not found.blocks or self.ends_component(node):
+                break
+            if self.retry() != "r":
                 return Ending(
                     CHANGES,
-                    f"{said}; nothing after it was applied.",
+                    f"Stopped at {named(node)}, which didn't pass; nothing after it was applied.",
                     (Left(node.id, CHECK, "; ".join(found.found) or "didn't pass"),),
                     {"stopped_at": node.id},
                 )
-            if answer != "r":
-                if APPLY_WITH_BLOCKED_STEPS == NOTHING:
-                    said = f"Stopped at {named(node)}, which didn't pass"
-                    return Ending(
-                        CHANGES,
-                        f"{said}; nothing after it was applied.",
-                        (Left(node.id, CHECK, "; ".join(found.found) or "didn't pass"),),
-                        {"stopped_at": node.id},
-                    )
-                break
             found = self.run_check(node, again=True)
-        if found.status == ERROR:
-            return self.error(node, found.message, found.sign_in)
         if found.dependents == HOLD:
             self.blocking.add(node.id)
         return None
@@ -649,17 +715,20 @@ class Applying:
         for node in self.graph.nodes:
             if not self.not_passed(node.id) or not self.ends_component(node):
                 continue
-            while (found := self.latest[node.id]).blocks:
-                if self.screen.interactive and not self.auto and self._shown != node.id:
-                    # Other steps were shown after it, so the question shows it again.
-                    self.screen.show(self._checks[node.id])
-                    self._shown = node.id
-                if self.retry() != "r":
-                    return None
+            while (found := self.latest[node.id]).blocks or found.status == ERROR:
+                if found.status == ERROR:
+                    stopped = self.renew(node, found.message, found.sign_in, after=False)
+                    if stopped is not None:
+                        return stopped
+                else:
+                    if self.screen.interactive and not self.auto and self._shown != node.id:
+                        # Other steps were shown after it, so the question shows it again.
+                        self.screen.show(self._checks[node.id])
+                        self._shown = node.id
+                    if self.retry() != "r":
+                        return None
                 self.planning.at(node)
                 self.run_check(node, again=True)
-            if found.status == ERROR:
-                return self.error(node, found.message, found.sign_in, after=False)
             if found.dependents != HOLD:
                 self.blocking.discard(node.id)
                 stopped = self.mark(node)
@@ -673,6 +742,7 @@ class Applying:
         live = Block("", self.planning.footer)
         live.message = f"{'Retrying' if again else 'Checking'} {named(node)}"
         call = self.run_live(live, node, "apply", *self.step_arguments(node))
+        self.stop_if_interrupted()
         found = ending(node, call)
         self.latest[node.id] = found
         file = self.planning.write_file(found)
@@ -686,6 +756,8 @@ class Applying:
             why(block, found.waits, style="yellow")
         if found.status == ERROR:
             block.add("Failure:", found.message or "it ended in error without saying why")
+            if renewing.asks(self.screen, found.sign_in):
+                renewing.say(block, found.message, found.sign_in)
         self._checks[node.id] = block
         self.show(node, block)
         return found
@@ -704,35 +776,65 @@ class Applying:
 
     def deploy(self, node: Node) -> Ending | None:
         """Plan the step again when its turn needs it, ask when its change isn't approved, then
-        apply it; the step's block is shown once, at how it ends, after any question."""
+        apply it; the step's block is shown once, at how it ends, after any question.
+
+        At a terminal, a plan or apply that ends on a sign-in to renew asks first: `r` plans the
+        step again in its turn and applies that plan. A step whose apply ended so, and whose plan
+        again has no change, counts as applied.
+        """
         opening = self.opening[node.id]
         again = opening.status in (DEFERRED, BLOCKED) or self.depends_applied(node)
         if not again and opening.status != CHANGES:
             return None
-        block = self.block(node)
         planned = opening
-        if again:
-            planned = self.plan_again(node, block)
-            if planned.status == ERROR:
-                return self.error(node, planned.message, planned.sign_in)
-            if planned.status == DEFERRED:
-                self.blocking.add(node.id)
-                return None
-            if planned.status != CHANGES:
-                return None
-        waited = self.screen.waited
-        stopped = self.approve(node, planned, planned.decisions, again=again)
-        block.waited += self.screen.waited - waited
-        if stopped is not None:
-            self.show_planned(node, block, planned)
-            return stopped
-        self.record_by_flag(node, planned)
-        return self.apply(node, block, planned)
+        renewed = False
+        while True:
+            self.unsettled = None
+            block = self.block(node)
+            if again:
+                planned = self.plan_again(node, block)
+                if planned.status == ERROR:
+                    stopped = self.renew(node, planned.message, planned.sign_in)
+                    if stopped is not None:
+                        return stopped
+                    continue
+                if planned.status == DEFERRED:
+                    self.blocking.add(node.id)
+                    return None
+                if planned.status != CHANGES:
+                    if renewed:
+                        block.finish(APPLIED)
+                        self.show(node, block)
+                        self.settle(node, Applied(APPLIED, planned.dependents, planned.summary))
+                    return None
+            waited = self.screen.waited
+            stopped = self.approve(node, planned, planned.decisions, again=again)
+            block.waited += self.screen.waited - waited
+            if stopped is not None:
+                self.show_planned(node, block, planned)
+                return stopped
+            self.record_by_flag(node, planned)
+            ended = self.apply(node, block, planned)
+            if ended.status == ERROR:
+                stopped = self.renew(node, ended.message, ended.sign_in)
+                if stopped is not None:
+                    return stopped
+                again = renewed = True
+                continue
+            if ended.status == WAITING:
+                return Ending(
+                    CHANGES,
+                    f"{named(node)} waits on running work: {ended.message}",
+                    (Left(node.id, CHECK, ended.message or "it waits on running work"),),
+                )
+            self.settle(node, ended)
+            return None
 
     def plan_again(self, node: Node, block: Block) -> Planned:
         """Plan a step in its turn, showing it only when it ends there, in error or deferred."""
         block.outcome = "planning"
         planned = self.interruptible(block, lambda: self.planning.start(node, again=True))
+        self.stop_if_interrupted()
         self.latest[node.id] = planned
         if planned.status not in (NO_CHANGES, CHANGES):
             self.show_planned(node, block, planned)
@@ -743,6 +845,8 @@ class Applying:
         block.finish(planned.status)
         if planned.status == ERROR:
             block.add("Failure:", planned.message or "its plan ended in error without saying why")
+            if renewing.asks(self.screen, planned.sign_in):
+                renewing.say(block, planned.message, planned.sign_in)
         if planned.status == DEFERRED:
             block.add("Deferred:", planned.waits)
         said = step_plan(planned.decisions, planned.summary)
@@ -764,8 +868,7 @@ class Applying:
         unapproved = [item for item in decisions if str(item.get("digest")) not in self.approved]
         if not unapproved:
             return None
-        covers = self.covers_in_turn if again else self.covers
-        if all(covers(item) for item in unapproved):
+        if all(self.covers(item) for item in unapproved):
             flagged = [item for item in unapproved if self.by_flag_covers(item)]
             if flagged:
                 self.screen.blank()
@@ -779,17 +882,21 @@ class Applying:
                 self.by_flag |= {str(item.get("digest")) for item in flagged}
             self.allow(decisions)
             return None
-        # Under the default settings, only a destroy planned in a step's turn asks again.
+        # Only a destroy or a confirmation planned in a step's turn asks again.
         destroying = again and any(destroys(item) for item in unapproved)
+        confirming = again and any(confirms(item) for item in unapproved)
         if destroying:
             said = f"{named(node)} destroys or revokes something"
+        elif confirming:
+            said = f"{named(node)} asks a person to confirm something"
         elif again:
             said = f"{named(node)} has a change first planned in its turn"
         else:
             said = f"{named(node)}'s change isn't approved"
         self.screen.blank()
         then = "so it asks again" if self.screen.interactive else "so the apply stops here"
-        self.screen.note(f"{said}, {then}." if destroying else f"{said}.", "bold yellow")
+        explained = destroying or (confirming and not self.screen.interactive)
+        self.screen.note(f"{said}, {then}." if explained else f"{said}.", "bold yellow")
         if self.screen.interactive:
             if self.ask([planned], IN_TURN, show=True):
                 self.allow(decisions)
@@ -823,7 +930,14 @@ class Applying:
         def added(kind: str) -> int:
             return sum(int((item.get("counts") or {}).get(kind) or 0) for item in flagged)
 
-        self.record.data.setdefault(APPROVED_DESTROYS, []).append(
+        # A step retried after a sign-in to renew keeps one entry: its last plan's.
+        listed = [
+            item
+            for item in self.record.data.get(APPROVED_DESTROYS, [])
+            if item.get("step") != node.id
+        ]
+        self.record.data[APPROVED_DESTROYS] = listed
+        listed.append(
             {
                 "step": node.id,
                 "destroyed": sorted(str(name) for item in flagged for name in item["destroyed"]),
@@ -836,10 +950,11 @@ class Applying:
     def allow(self, decisions: Sequence[dict]) -> None:
         self.approved |= {str(item.get("digest")) for item in decisions}
 
-    def apply(self, node: Node, block: Block, planned: Planned) -> Ending | None:
-        """Apply the step's saved plan, which its component takes as approved.
+    def apply(self, node: Node, block: Block, planned: Planned) -> Applied:
+        """Apply the step's saved plan, which its component takes as approved, and show how it
+        ended, an interrupted one too, which then ends the walk.
 
-        A component that still stops at a decision ends the apply in error.
+        A component that still stops at a decision ends in error.
         """
         if self.before_applying is not None:
             self.before_applying()
@@ -851,16 +966,26 @@ class Applying:
                 ERROR,
                 message=f"its apply asked for a decision its saved plan doesn't hold: {ended.message}",
             )
-        stopped = self.applied_ending(node, block, ended, planned)
-        if stopped is None and self.on_applied is not None:
-            self.on_applied(node, ended)
-        if stopped is None and ended.status == APPLIED:
+        self.unsettled = node, ended
+        if ended.status == APPLIED:
+            # Before anything that can fail or be interrupted, so the ending says it was applied.
             self.applied.add(node.id)
-        if stopped is None and ended.dependents == DEFER:
+        self.show_applied(node, block, ended, planned)
+        self.stop_if_interrupted()
+        return ended
+
+    def settle(self, node: Node, ended: Applied) -> None:
+        """Take a step's apply as done: run what follows an apply, and keep what it says for the
+        steps that depend on it."""
+        if self.on_applied is not None:
+            self.on_applied(node, ended)
+        if ended.status == APPLIED:
+            self.applied.add(node.id)
+        if ended.dependents == DEFER:
             self.deferring.add(node.id)
-        if stopped is None and ended.dependents == HOLD:
+        if ended.dependents == HOLD:
             self.blocking.add(node.id)
-        return stopped
+        self.unsettled = None
 
     def run_saved(self, block: Block, node: Node) -> Applied:
         """Run a deploy step's apply with its saved plan, its block live; how it ended.
@@ -875,6 +1000,9 @@ class Applying:
         call = self.run_live(
             block, node, "apply", *self.step_arguments(node), "--saved-plan", str(saved)
         )
+        if self.interrupted and call.result is None:
+            # The interrupt ended the component before it could say how the step ended.
+            return Applied(INTERRUPTED)
         ended = applied(node, call)
         if node.adoption:
             self.adoptions.update(
@@ -882,10 +1010,8 @@ class Applying:
             )
         return ended
 
-    def applied_ending(
-        self, node: Node, block: Block, ended: Applied, planned: Planned
-    ) -> Ending | None:
-        """Show how a step's apply of ``planned`` ended; None when the walk goes on."""
+    def show_applied(self, node: Node, block: Block, ended: Applied, planned: Planned) -> None:
+        """Show how a step's apply of ``planned`` ended."""
         block.finish({DECIDING: CHANGES}.get(ended.status, ended.status))
         said = step_plan(planned.decisions, ended.summary)
         told = applied_said(planned.summary, ended.summary, said)
@@ -897,6 +1023,8 @@ class Applying:
             counts(block, planned.decisions, ended.summary, told)
         if ended.status == ERROR:
             block.add("Failure:", ended.message or "it ended in error without saying why")
+            if renewing.asks(self.screen, ended.sign_in):
+                renewing.say(block, ended.message, ended.sign_in)
         if ended.status == WAITING:
             block.add("Waiting:", ended.message or "it waits on running work")
             running = [str(item) for item in ended.waiting.get("running") or []]
@@ -904,24 +1032,34 @@ class Applying:
                 block.add("Still Running:", item)
             why(block, *running)
         self.show(node, block)
-        if ended.status == ERROR:
-            return self.error(node, ended.message, ended.sign_in)
-        if ended.status == WAITING:
-            return Ending(
-                CHANGES,
-                f"{named(node)} waits on running work: {ended.message}",
-                (Left(node.id, CHECK, ended.message or "it waits on running work"),),
-            )
-        return None
+
+    def renew(
+        self, node: Node, message: str | None, sign_in: SignIn | None, *, after: bool = True
+    ) -> Ending | None:
+        """At a terminal, ask about a step just shown that ended on a sign-in to renew: None to
+        run it again; else how the apply ends, as without a terminal, or interrupted. Any other
+        error ends the apply."""
+        if not renewing.asks(self.screen, sign_in):
+            return self.error(node, message, sign_in, after=after)
+        answer = renewing.ask(self.screen, self.record, [(node.id, message)])
+        if answer == renewing.RETRIED:
+            self.planning.at(node)
+            return None
+        stopped = self.error(node, message, sign_in, after=after)
+        if answer == renewing.INTERRUPTED:
+            self.interrupted = True
+            stopped = interrupted(stopped, (node.id,))
+        return stopped
 
     def error(
-        self, node: Node, message: str | None, sign_in: str | None = None, *, after: bool = True
+        self, node: Node, message: str | None, sign_in: SignIn | None = None, *, after: bool = True
     ) -> Ending:
-        """How the apply ends in error at the step, naming the sign-in to renew, if any;
-        ``after`` says that the error left the steps after it unapplied."""
+        """How the apply ends in error at the step, naming the command that renews its sign-in,
+        if any; ``after`` says that the error left the steps after it unapplied."""
         said = (message or "it said nothing").rstrip(".")
         left = " Nothing after it was applied." if after else ""
-        said = naming(f"{named(node)} failed: {said}.{left} {in_log(self.log)}", sign_in)
+        command = sign_in.command if sign_in is not None else None
+        said = naming(f"{named(node)} failed: {said}.{left} {in_log(self.log)}", command)
         return Ending(ERROR, said, (), {"errors": [{"entry": node.id, "message": message}]})
 
     def mark(self, node: Node) -> Ending | None:
@@ -942,13 +1080,17 @@ class Applying:
 
     def mark_component(self, node: Node) -> Ending | None:
         """Record the component's applied commit, which the run record keeps; it is bookkeeping,
-        so nothing is shown."""
+        so nothing is shown unless it ends on a sign-in to renew."""
         cli = self.planning.cli(node.repository, node.command)
-        call = cli.run("outputs", "mark-applied", "--json")
-        events = call.finished("mark-applied")
-        if call.status == ERROR or not events:
+        while True:
+            call = cli.run("outputs", "mark-applied", "--json")
+            events = call.finished("mark-applied")
+            if call.status != ERROR and events:
+                break
             said = f"{node.component}'s applied commit wasn't recorded: {call.message}"
-            return Ending(ERROR, naming(said, call.waiting.get("command")))
+            stopped = self.renew_outputs(node, "mark-applied", said, call.sign_in)
+            if stopped is not None:
+                return stopped
         commit = str(events[-1].get("commit") or "")
         self.record.data.setdefault("applied_commits", {})[node.component] = commit
         self.record.save()
@@ -956,16 +1098,39 @@ class Applying:
 
     def deregister(self, node: Node) -> Ending | None:
         """Delete the component's record from the Component Outputs, so the instance holds none of
-        it; the run record keeps that it did."""
-        call = self.planning.cli(node.repository, node.command).run(
-            "outputs", "deregister", "--json"
-        )
-        if call.status == ERROR:
+        it; the run record keeps that it did. Only `no-changes`, which `outputs deregister` ends
+        with whether it deleted the record or found none, counts: any other ending, `failed` or a
+        wait included, leaves the record."""
+        cli = self.planning.cli(node.repository, node.command)
+        while (call := cli.run("outputs", "deregister", "--json")).status != NO_CHANGES:
             said = f"{node.component}'s record wasn't deleted: {call.message}"
-            return Ending(ERROR, naming(said, call.waiting.get("command")))
+            stopped = self.renew_outputs(node, "deregister", said, call.sign_in)
+            if stopped is not None:
+                return stopped
         self.record.data.setdefault("deregistered", []).append(node.component)
         self.record.save()
         return None
+
+    def renew_outputs(
+        self, node: Node, action: str, said: str, sign_in: SignIn | None
+    ) -> Ending | None:
+        """At a terminal, ask about a component's `outputs` call that ended on a sign-in to
+        renew, showing it as a step: None to run it again; else how the apply ends."""
+        stopped = Ending(ERROR, naming(said, sign_in.command if sign_in is not None else None))
+        if not renewing.asks(self.screen, sign_in):
+            return stopped
+        block = Block(f"{node.component} outputs {action}", self.planning.footer)
+        block.finish(ERROR)
+        block.timed = False
+        renewing.say(block, said, sign_in)
+        self.screen.show(block)
+        answer = renewing.ask(self.screen, self.record, [(node.id, said)])
+        if answer == renewing.RETRIED:
+            return None
+        if answer == renewing.INTERRUPTED:
+            self.interrupted = True
+            return interrupted(stopped, (node.id,))
+        return stopped
 
     # Endings ----------------------------------------------------------------------------
 
@@ -1009,11 +1174,47 @@ class Applying:
         """Whether a step is a blocking check that didn't pass and that the walk went past."""
         return step in self.blocking and self.latest[step].blocks
 
+    def pipelines_adoption(self) -> Node | None:
+        """The step that opens the pipelines repository's Adoption PR, once the walk began to
+        apply its component, whose steps before it can hold Dagster's runs."""
+        begun = {node.component for node in self.graph.nodes if node.id in self.applied}
+        if self.unsettled is not None:
+            begun.add(self.unsettled[0].component)
+        return next(
+            (
+                node
+                for node in self.graph.nodes
+                if node.adoption == adoption.PIPELINES
+                and not node.destroy
+                and node.component in begun
+            ),
+            None,
+        )
+
+    def short_of(self, node: Node) -> bool:
+        """Whether the walk ended before a step was done."""
+        return node.id not in self.turned or node.id in self.held
+
+    def may_be_held(self, ending: Ending) -> str | None:
+        """What the ending says of Dagster's runs: what starts them again when the apply stopped
+        partway, unless the step it stopped at says so itself, or while the pipelines
+        repository's Adoption PR is open or couldn't be read."""
+        opens = self.pipelines_adoption()
+        if opens is not None and self.short_of(opens):
+            if "Dagster's runs" in ending.message:
+                return None
+            return (
+                f"{adoption.MAY_BE_HELD} `{self.command}` finishes and the pipelines repository's "
+                "Adoption PR, if one is open, is merged and released: run it again soon."
+            )
+        unread = opens is not None and "adoption_unread" in ending.detail
+        held = unread or adoption.may_hold_runs(ending.detail["adoption_prs"])
+        return adoption.RELEASE_SOON if held else None
+
     def adoption_prs(self, ending: Ending, checks: Sequence[Planned]) -> list[str]:
-        """What is left of each Managed Repository's Adoption PR the apply's steps reported that
-        is still outstanding, a line each, unless a check that didn't pass, among ``checks``,
-        names it. None is listed when they can't be read, which the ending says and which never
-        changes how the apply ended."""
+        """What is left of each Adoption PR still outstanding, a line each, unless a check that
+        didn't pass, among ``checks``, names it. None is listed when they can't be
+        read, which the ending says and which never changes how the apply ended."""
         found: list[dict] = []
         try:
             found = self.still_outstanding(interrupted=ending.detail.get("reason") == INTERRUPTED)
@@ -1030,26 +1231,27 @@ class Applying:
 
     def still_outstanding(self, *, interrupted: bool) -> list[dict]:
         """The Adoption PRs still outstanding of the components that maintain those the apply's
-        steps reported, read now, since one can be released while the apply runs. An apply that
-        was ``interrupted`` starts no process to read them."""
-        reported = adoption.reported(self.adoptions)
-        if not reported:
+        steps reported, and of the pipelines repository's, whose step reports none it left as it
+        was. They are read now, since one can be released while the apply runs. An apply that was
+        ``interrupted`` starts no process to read them."""
+        asked = {item["managed_by"] for item in adoption.reported(self.adoptions)}
+        opens = self.pipelines_adoption()
+        if opens is not None and not self.short_of(opens):
+            asked.add(opens.component)
+        if not asked:
             return []
         if interrupted:
             raise KeyboardInterrupt
         with self.screen.busy("Reading the Adoption PRs"):
             return adoption.outstanding(
-                adoption.read(
-                    self.session.instance,
-                    self.planning.copies,
-                    {item["managed_by"] for item in reported},
-                )
+                adoption.read(self.session.instance, self.planning.copies, asked)
             )
 
     def ended(self, ending: Ending) -> Ending:
-        """The ending: the blocking checks that didn't pass, then those that don't block, each
-        with its count of items and its file, then the Adoption PRs still outstanding. Before the walk,
-        the plan's report just shown lists the checks."""
+        """The ending: the blocking checks that didn't pass, those that don't block and those that
+        flag a fault, each with its count of items and its file, then the Adoption PRs still
+        outstanding. While nothing applied, no step is held back and each check ends as the plan's
+        report showed it, the report lists them."""
         latest = [self.latest[node.id] for node in self.graph.nodes]
         ending.detail["handoffs"] = self.planning.files(latest)
         self.screen.end(steps=self._index)
@@ -1062,21 +1264,26 @@ class Applying:
                 found for item in past if item.id not in said and (found := item.left()) is not None
             )
         stopped, left = blocking(latest), remaining(latest)
-        adoptions = (
-            self.adoption_prs(ending, [*stopped, *left])
-            if ending.status != ERROR or self.applied
-            else []
-        )
+        adoptions = self.adoption_prs(ending, [*stopped, *left])
         # "Stopped at" heads the list only when the walk stopped at one of them.
-        heading = STOPPED_AT if ending.detail.get("stopped_at") else BLOCKING_NOT_PASSED
-        if self._index or not self.reported:
+        stopped_at = ending.detail.get("stopped_at")
+        heading = STOPPED_AT if stopped_at else BLOCKING_NOT_PASSED
+        differs = any(item.shown != self.opening[item.id].shown for item in latest)
+        since = self.applied or self.blocked or stopped_at or differs
+        if not self.reported or (self._index and since):
             self.screen.lines(self.planning.check_lines(heading, stopped))
             self.screen.lines(self.planning.check_lines(REMAINING, left))
+            self.screen.lines(self.planning.check_lines(FLAGGED_BY_CHECKS, flagged(latest)))
+        if faults := flagged(latest):
+            ending.detail["flagged"] = [item.id for item in faults]
         if left:
             ending.detail["not_passed"] = [item.id for item in left]
         if self.blocked:
             ending.detail["blocked"] = sorted(self.blocked)
         self.screen.section(WAITING_ON, [Text(f"- {line}") for line in adoptions])
+        if held := self.may_be_held(ending):
+            self.screen.blank()
+            self.screen.note(held, "bold orange1")
         if ending.detail.get("adoption_unread"):
             self.screen.blank()
             self.screen.labelled(
@@ -1099,15 +1306,22 @@ class Applying:
         ]
 
     def run_live(self, block: Block, node: Node, *arguments: str) -> Call:
-        """One command of a step's component, its block live meanwhile."""
+        """One command of a step's component, its block live meanwhile, saying what the component
+        says it waits for, such as a workload that restarts."""
         cli = self.planning.cli(node.repository, node.command)
-        return self.interruptible(block, lambda: cli.run(*arguments))
+
+        def heard(event: dict) -> None:
+            if event.get("event") == components.PROGRESS:
+                block.message = str(event.get("message") or "")
+
+        return self.interruptible(block, lambda: cli.run(*arguments, on_event=heard))
 
     def interruptible[T](self, block: Block, work: Callable[[], T]) -> T:
         """Run ``work``, which starts a step's process, on its own thread, its block live.
 
         It waits in short turns so an interrupt is taken at once; on Windows a wait with no
-        timeout can't be interrupted.
+        timeout can't be interrupted. An interrupt leaves the process to end on its own, so its
+        result is still returned, with the walk marked interrupted.
         """
 
         def waited(future: Future[T]) -> T:
@@ -1116,7 +1330,16 @@ class Applying:
             return future.result()
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            return self.screen.run_live(block, waited, pool.submit(work))
+            running = pool.submit(work)
+            with suppress(KeyboardInterrupt):
+                return self.screen.run_live(block, waited, running)
+            self.interrupted = True
+        return running.result()
+
+    def stop_if_interrupted(self) -> None:
+        """End the walk once an interrupt came while a step's process ran."""
+        if self.interrupted:
+            raise KeyboardInterrupt
 
     def block(self, node: Node) -> Block:
         return Block(

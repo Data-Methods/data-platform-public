@@ -7,7 +7,7 @@ kept, and a tag that moved stops every command.
 
 A manifest names the dp-instance that runs its release and each template's repository, commit and
 Template Version. One at a newer schema stops whatever reads it and names how to install a
-dp-instance that can; one at an older schema names the dp-instance that upgrades to it.
+dp-instance that can.
 """
 
 from __future__ import annotations
@@ -21,13 +21,13 @@ from pathlib import Path
 from . import gitops, installed, processes
 from .outcome import UNREAD, Stop, failed
 
-RELEASES_URL = "https://github.com/Data-Methods/data-platform-public.git"
+# The public repository of the Release Manifests and their notes, each release at its tag.
+PUBLIC_URL = "https://github.com/Data-Methods/data-platform-public"
+RELEASES_URL = f"{PUBLIC_URL}.git"
 TAG_PREFIX = "refs/tags/platform-release/"
 TOOL_TAG_PREFIX = "refs/tags/dp-instance/"
 # The manifest schema this dp-instance reads.
 SCHEMA = 4
-# The stop reason for a manifest an earlier dp-instance reads.
-OLDER = "older-platform"
 # A Platform Version, YYYY.N.P, or a candidate's, YYYY.N.P-rc.N, with no leading zero. It,
 # `version_key`, `base`, `family` and `candidate_number` mirror the Template Engine's
 # `contracts`, which dp-instance doesn't depend on; both test the same table of versions.
@@ -72,18 +72,10 @@ def candidate_number(version: str) -> int | None:
     return None if number is None else int(number)
 
 
-def install_spec(revision: str, *, development: bool = False) -> str:
-    """The source uv installs dp-instance from, at a revision of the public repository.
-
-    A candidate's dp-instance is a commit of the development repository instead.
-    """
-    repository = "data-platform-public-dev" if development else "data-platform-public"
-    return f"git+https://github.com/Data-Methods/{repository}@{revision}#subdirectory=tools/dp-instance"
-
-
-def tool_tag(version: str) -> str:
-    """The tag of a published dp-instance version."""
-    return f"dp-instance/{version}"
+def notes_url(version: str) -> str:
+    """Where a published release's notes are read on GitHub: at its tag, which keeps them after
+    they leave `main`."""
+    return f"{PUBLIC_URL}/blob/platform-release/{version}/platform-releases/{version}.md"
 
 
 def published(origin: str) -> bool:
@@ -91,12 +83,10 @@ def published(origin: str) -> bool:
     return origin.startswith(TAG_PREFIX.removeprefix("refs/tags/"))
 
 
-def sources_said(sources: Mapping[str, str]) -> str:
-    """Sources as a run's title names them, sorted by template: `data-platform-infrastructure at
-    1a2b3c4`, several joined with ` and `."""
-    return " and ".join(
-        f"{template} at {commit[:7]}" for template, commit in sorted(sources.items())
-    )
+def sources_said(sources: Mapping[str, str]) -> list[str]:
+    """Each source as a run names it, sorted by template: `data-platform-infrastructure at
+    1a2b3c4`."""
+    return [f"{template} at {commit[:7]}" for template, commit in sorted(sources.items())]
 
 
 def reader(document: dict, origin: str) -> str:
@@ -105,14 +95,6 @@ def reader(document: dict, origin: str) -> str:
     if published(origin):
         return f"dp-instance self update --to {document.get('platform_version')}"
     return f"dp-instance self update --to {origin}"
-
-
-def minimum_of(document: dict) -> str | None:
-    """The oldest dp-instance a schema 3 manifest's release names as running it, if it names
-    one."""
-    named = document.get("dp_instance")
-    minimum = named.get("minimum") if isinstance(named, dict) else None
-    return minimum if isinstance(minimum, str) and installed.VERSION.fullmatch(minimum) else None
 
 
 @dataclass(frozen=True)
@@ -173,13 +155,11 @@ def built(
 
 @dataclass(frozen=True)
 class Tool:
-    """The dp-instance a manifest names: what uv installs, its version when the manifest says it,
-    whether that version is a schema 3 release's oldest, and the commit it names."""
+    """The dp-instance a manifest names: what uv installs, its version and its commit."""
 
     spec: str
-    version: str | None
-    minimum: bool = False
-    commit: str | None = None
+    version: str
+    commit: str
 
 
 def dp_instance_entry(text: str, origin: str) -> Tool | None:
@@ -204,10 +184,7 @@ def dp_instance_entry(text: str, origin: str) -> Tool | None:
         and installed.VERSION.fullmatch(version)
     ):
         spec = f"git+https://github.com/{repo}@{commit}#subdirectory=tools/dp-instance"
-        return Tool(spec, version, commit=commit)
-    minimum = minimum_of(document)
-    if minimum is not None:
-        return Tool(install_spec(tool_tag(minimum)), minimum, minimum=True)
+        return Tool(spec, version, commit)
     return None
 
 
@@ -217,21 +194,6 @@ def unread(document: dict) -> str | None:
     if type(schema) is int and schema > SCHEMA:
         return f"is at schema version {schema}"
     return None
-
-
-def older(document: dict) -> Stop | None:
-    """The stop for a manifest at an older schema, which an earlier dp-instance upgrades to;
-    None for any other."""
-    schema = document.get("schema_version")
-    if type(schema) is not int or not 0 < schema < SCHEMA:
-        return None
-    version = document.get("platform_version")
-    return Stop(
-        "failed",
-        f"Platform {version}'s manifest is for an earlier dp-instance. Run `dp-instance self "
-        f"update --to {version}`, which installs the one that upgrades to it. Nothing has changed.",
-        reason=OLDER,
-    )
 
 
 def _require(condition: bool, origin: str, message: str) -> None:
@@ -277,9 +239,6 @@ def parse(text: str, origin: str) -> Manifest:
             f"dp-instance that reads it: `{reader(document, origin)}`.",
             reason=UNREAD,
         )
-    stop = older(document)
-    if stop is not None:
-        raise stop
     _require(document.get("schema_version") == SCHEMA, origin, f"schema_version must be {SCHEMA}")
     version = document.get("platform_version")
     _require(
@@ -320,7 +279,6 @@ class Releases:
         self.cache = cache
         self._refs: dict[str, str] | None = None
         self._published: dict[str, str] | None = None
-        self._documents: list[tuple[str, dict]] | None = None
 
     def _ready(self) -> None:
         if not (self.cache / "HEAD").exists():
@@ -406,31 +364,17 @@ class Releases:
             raise failed(f"platform-release/{version} holds no platform-releases/{version}.json.")
         return content.stdout
 
-    def fetch_all(self) -> None:
-        """Fetch every published manifest not fetched yet, in one shallow fetch."""
-        published = self.published()
-        self._ready()
-        missing = [version for version in published if not self._has(version).ok]
-        if missing:
-            refspecs = [f"{TAG_PREFIX}{version}:{TAG_PREFIX}{version}" for version in missing]
-            gitops.remote_git(
-                *self._named, "fetch", "--quiet", "--depth=1", "--no-tags", RELEASES_URL, *refspecs
-            )
-
-    def documents(self) -> list[tuple[str, dict]]:
-        """Every published manifest's raw JSON, newest first, read once per command."""
-        if self._documents is None:
-            self.fetch_all()
-            found = []
-            for version in reversed(list(self.published())):
-                try:
-                    document = json.loads(self.text(version))
-                except ValueError:
-                    continue
-                if isinstance(document, dict):
-                    found.append((version, document))
-            self._documents = found
-        return self._documents
+    def notes(self, version: str) -> str | None:
+        """The release notes published beside a release's manifest, at its tag; None when it has
+        none."""
+        self.text(version)
+        found = gitops.git(
+            *self._named,
+            "show",
+            f"{TAG_PREFIX}{version}:platform-releases/{version}.md",
+            check=False,
+        )
+        return found.stdout if found.ok else None
 
     def document(self, version: str) -> dict:
         """A published manifest's raw JSON; empty when it isn't a JSON object."""

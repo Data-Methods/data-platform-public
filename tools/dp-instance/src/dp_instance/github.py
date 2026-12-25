@@ -256,6 +256,20 @@ def compare(folder: Path, url: str, base: str, head: str) -> tuple[str, int]:
     return found[0], int(found[1])
 
 
+def tree(folder: Path, url: str, ref: str) -> tuple[str, str]:
+    """The commit ``ref`` names in the repository at ``url``, and its tree, as GitHub holds
+    them."""
+    host, path = _host(url), gitops.parse_repository_url(url)[1]
+    arguments = ("api", f"repos/{path}/commits/{ref}", "--hostname", host)
+    answered = _run(
+        folder, host, *arguments, "--jq", ".sha,.commit.tree.sha", timeout=COMPARE_SECONDS
+    )
+    found = answered.stdout.split()
+    if len(found) != 2 or not all(gitops.COMMIT.fullmatch(item) for item in found):
+        raise failed(f"gh api named no commit of {ref} dp-instance reads.")
+    return found[0], found[1]
+
+
 def plan_comment(folder: Path, url: str) -> int | None:
     """The ID of your own comment holding a plan on the pull request at ``url``; None when there
     is none. Another person's plan comment is never yours to edit."""

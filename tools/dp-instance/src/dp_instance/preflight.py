@@ -1,11 +1,12 @@
 """`dp-instance preflight`: each component's own checks of this workstation, read only.
 
 It runs every component's preflight at once, from `main`'s code or, with `--to` or `--source`, from
-the target's templates, against its own copies of `origin/main` in
-`.dp-instance/preflight/`.
-It holds no run lock and works signed out and before the state account exists; each preflight
-says what it needs. It writes only its own run record. `foundation plan` runs
-Infrastructure's the same way, from the new checkout, before it plans.
+the target's templates, against `origin/main` in a set of `plan`'s copies no other command holds.
+With a target it first checks that Git has the name and email `prepare` commits with. A target's
+templates stay there while a preflight doesn't pass, so running it again builds no environment
+again, and go once every one passes. It holds no run lock and works signed out and before the state
+account exists; each preflight says what it needs. It writes only its own run record. `foundation
+plan` runs Infrastructure's the same way, from the new checkout, before it plans.
 """
 
 from __future__ import annotations
@@ -18,12 +19,12 @@ from pathlib import Path
 
 from rich.text import Text
 
-from . import active, applied, declaration, listing, places, targets, template_sources
+from . import active, applied, declaration, gitops, listing, places, targets, template_sources
 from .components import Call, Cli, Log, as_finished, built, each
 from .instance import enabled_components, listed_components
 from .listing import Component, Repository
 from .manifest import Manifest
-from .outcome import NO_CHANGES, Result, Stop, failed
+from .outcome import NO_CHANGES, Result, Stop, ended_by, failed
 from .record import Record, runs_folder
 from .screen import Block, Line, Screen, duration, outcome_style
 from .session import Session
@@ -107,8 +108,8 @@ class Preflights:
         """The listed components a walk takes: each enabled one, and each listed `enabled: false`
         that the Component Outputs still register, which a walk destroys.
 
-        The outputs are read only when a component is listed off, and one that can'"'"'t be read
-        stops nothing, so a workstation that can'"'"'t reach them is still checked.
+        The outputs are read only when a component is listed off, and one that can't be read
+        stops nothing, so a workstation that can't reach them is still checked.
         """
         off = listed - self.present
         if not off:
@@ -123,14 +124,15 @@ class Preflights:
     def relative(self, path: Path) -> str:
         return self.session.relative(path)
 
-    def fetch_sources(self) -> None:
-        """Fetch every repository's target source at once, for `preflight --to` to run from."""
+    def fetch_sources(self, kind: str) -> None:
+        """Fetch every repository's target source at once into the set of copies ``kind``, for
+        `preflight --to` to run from."""
         instance = self.session.instance
         keys = [repository.key for repository in self.repositories]
         template_sources.check_development_keys(instance, self.manifest, keys)
 
         def fetch(key: str) -> bool:
-            folder = places.preflight_source(instance, key)
+            folder = places.preflight_source(instance, kind, key)
             self.sources[key] = folder
             development = template_sources.from_development(self.manifest, key)
             commit = self.manifest.templates[key].commit
@@ -330,10 +332,11 @@ class Preflights:
         for line in reasons:
             self.screen.print(Text.assemble("- ", line.text))
 
-    def walk(self) -> Result:
+    def walk(self, kind: str) -> Result:
+        """Run each preflight and say how they ended, against the set of copies ``kind``."""
         screen, instance = self.screen, self.session.instance
         # It reads no Component Outputs, so it can check a workstation that can't reach them.
-        title = targets.title(self.manifest)
+        title = targets.release(self.manifest)
         code = (
             f"the templates of {title}"
             if self.record.data.get("target")
@@ -345,6 +348,7 @@ class Preflights:
                 "Running each component's checks of this workstation, its sign-in and its access, "
                 f"with {code}"
             ),
+            listed=targets.sources(self.manifest),
         )
         screen.run_record(self.relative(self.record.folder) + "/")
         unlisted = sorted(key for key in instance.components if key not in self.manifest.templates)
@@ -361,14 +365,16 @@ class Preflights:
         screen.working()
         try:
             if self.record.data.get("target"):
+                # `prepare` commits to build it. First, since it takes a moment and the
+                # components' checks take minutes.
+                gitops.check_identity(self.copies.values())
                 # From the target's own code, so a component new in it is checked too.
-                self.fetch_sources()
+                self.fetch_sources(kind)
             checks = self.checks()
             self.run(checks)
-        except KeyboardInterrupt:
-            return self.stopped(Stop("failed", "Interrupted.", reason="interrupted"))
-        except Stop as stop:
-            return self.stopped(stop)
+        except (Stop, KeyboardInterrupt, OSError) as error:
+            return self.stopped(ended_by(error))
+        places.remove_own(self.sources.values())
         screen.ended(
             PART,
             time.monotonic() - self.started,
@@ -402,9 +408,15 @@ def preflight(
     shared state.
     """
     instance = session.instance
+    option = f" --to {to}" if to else ""
+    if sources:
+        option = "".join(f" --source {template}={ref}" for template, ref in sources.items())
+    if to == targets.MAIN:
+        to, sources = None, targets.at_main(instance.components)
     # A target is read first: one this dp-instance can't read stops before anything is fetched.
     aimed = targets.target(session.releases, to) if to else None
-    _, copies = session.mains(places.PREFLIGHT)
+    kind = session.own_set(places.PLAN)
+    _, copies = session.mains(kind)
     if sources or aimed is None:
         on, standing = targets.on_main(active.on_main(copies), session.releases)
     if sources:
@@ -413,14 +425,11 @@ def preflight(
     if aimed is None:
         manifest = on
         targets.refuse_older(session.releases, standing)
-        target, option = None, ""
+        target = None
         goal = f"preflight: every component's preflight, from Platform {manifest.platform_version}'s main"
     else:
         manifest = aimed
         target, release = targets.label(manifest), targets.title(manifest)
-        option = f" --to {to}"
-        if sources:
-            option = "".join(f" --source {template}={ref}" for template, ref in sources.items())
         goal = f"preflight: every component's preflight, from {release}'s templates"
     record = Record.new(
         runs_folder(instance.state),
@@ -430,7 +439,7 @@ def preflight(
         manifest_origin=manifest.origin,
         command=f"dp-instance preflight{option}",
     )
-    record.manifest_path.write_text(manifest.text, encoding="utf-8")
     session.name(record)
+    record.manifest_path.write_text(manifest.text, encoding="utf-8")
     listed = {key: copies[key] for key in copies if key in manifest.templates}
-    return Preflights(session, record, manifest, listed).walk()
+    return Preflights(session, record, manifest, listed).walk(kind)

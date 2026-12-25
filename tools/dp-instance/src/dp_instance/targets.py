@@ -8,7 +8,7 @@ Version, goes back, or names a newer dp-instance than this one is refused.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from . import active, installed
@@ -20,7 +20,6 @@ from .manifest import (
     Releases,
     built,
     family,
-    minimum_of,
     read_file,
     reader,
     sources_said,
@@ -32,6 +31,8 @@ from .outcome import Stop, failed
 BELOW_MINIMUM = "below-minimum"
 # What joins where an instance stands to where an upgrade takes it.
 UPGRADING = ", upgrading to "
+# `--to main`: each template at its Development Repository's `main`.
+MAIN = "main"
 
 
 def named(standing: Standing) -> str:
@@ -46,12 +47,31 @@ def named(standing: Standing) -> str:
 
 
 def title(manifest: Manifest) -> str:
-    """The release a run runs, as every command names it, with each template it takes at a
-    source: `Platform 2026.11.0, data-platform-iot at 1a2b3c4`."""
-    sources = manifest.sources
-    return f"Platform {manifest.platform_version}" + (
-        f", {sources_said(sources)}" if sources else ""
-    )
+    """The release a run runs, as a sentence names it, with each template it takes at a source:
+    `Platform 2026.11.0, data-platform-iot at 1a2b3c4`."""
+    said = release(manifest)
+    return f"{said}, {' and '.join(sources(manifest))}" if manifest.sources else said
+
+
+def release(manifest: Manifest) -> str:
+    """The release a run runs, as a header names it above its sources: `Platform 2026.11.0`."""
+    return f"Platform {manifest.platform_version}"
+
+
+def sources(manifest: Manifest) -> list[str]:
+    """Each template the release takes at a source, as a header lists them: `data-platform-iot
+    at 1a2b3c4`."""
+    return sources_said(manifest.sources)
+
+
+def said(sentence: str, manifest: Manifest, then: str = "") -> str:
+    """``sentence``, which names the release, with a full stop, or with a colon and the templates
+    it takes at a source a line each below it, then ``then``, any sentences that follow."""
+    listed = sources(manifest)
+    if not listed:
+        return f"{sentence}. {then}" if then else f"{sentence}."
+    lines = [f"{sentence}, with:", *(f"- {item}" for item in listed)]
+    return "\n".join([*lines, then] if then else lines)
 
 
 def label(manifest: Manifest) -> str:
@@ -104,10 +124,8 @@ def on_main(held: Mapping[str, Held], releases: Releases) -> tuple[Manifest, Sta
 
 
 def _dp_instance(document: dict) -> str | None:
-    """The dp-instance a published manifest names: schema 4's own, schema 3's oldest."""
+    """The dp-instance version a published manifest names."""
     named = document.get("dp_instance")
-    if document.get("schema_version") == 3:
-        return minimum_of(document)
     version = named.get("version") if isinstance(named, dict) else None
     return version if isinstance(version, str) and installed.VERSION.fullmatch(version) else None
 
@@ -182,6 +200,12 @@ def check_next_stop(start: str, releases: Releases, target: Manifest) -> None:
 def on_sources(on: Manifest, sources: Mapping[str, Entry]) -> Manifest:
     """The release `main` is on, ``on``, with each template of ``sources`` at its source."""
     return built(on.platform_version, on.dp_instance, {**on.templates, **sources}, on.origin)
+
+
+def at_main(templates: Iterable[str]) -> dict[str, str]:
+    """What `--to main` names: every template at its Development Repository's `main`, as one
+    `--source <template>=main` each."""
+    return {template: MAIN for template in sorted(templates)}
 
 
 def is_version(to: str) -> bool:

@@ -29,6 +29,10 @@ _DNS = "DNS resolution failed"
 _LOOKUP = re.compile(
     r"(?:could not resolve hostname |could not resolve host: |lookup )([^\s:'\"]+)"
 )
+# Go's resolver timing out: `lookup <host> on <server>:53: read udp ...: i/o timeout`, or its
+# system resolver's `lookup <host>: i/o timeout`. A dial's own `i/o timeout` is no DNS failure,
+# so only one after a host's lookup is.
+_LOOKUP_TIMEOUT = re.compile(r"\blookup [a-z0-9.-]+\.[a-z0-9-]+(?: on \S+:\d+)?: .*\bi/o timeout")
 
 # The first kind with a marker in the failure's lowercase text wins. Each kind lists the
 # engine's markers, then Git's: curl's, for Git over HTTPS, and OpenSSH's.
@@ -41,6 +45,8 @@ _KINDS = (
             "nodename nor servname",
             "getaddrinfo failed",
             "no such host",
+            # Go's resolver, when the DNS server answers with an error.
+            "server misbehaving",
             "could not resolve host",
             "failed to resolve",
         ),
@@ -108,18 +114,29 @@ _KINDS = (
 
 
 def classify(text: str) -> str | None:
-    """The temporary failure ``text`` describes, if it describes one."""
-    lowered = (text or "").lower()
+    """The temporary failure ``text`` describes, if it describes one. A DNS failure names the
+    host it couldn't resolve, when the text says, so a person can tell which name is missing."""
+    # Terraform's error box wraps a line inside `lookup <host>` with its `│` border.
+    lowered = " ".join((text or "").lower().replace("│", " ").split())
     if any(marker in lowered for marker in _SIGN_IN):
         return None
+    if _LOOKUP_TIMEOUT.search(lowered):
+        return _unresolved(lowered)
     for description, markers in _KINDS:
         if any(marker in lowered for marker in markers):
-            if description == _DNS and any("." not in name for name in _LOOKUP.findall(lowered)):
-                return None
-            return description
+            return _unresolved(lowered) if description == _DNS else description
     if _STATUS.search(lowered):
         return "the service was busy"
     return None
+
+
+def _unresolved(lowered: str) -> str | None:
+    """A DNS failure, naming the host it couldn't resolve when ``lowered`` names one; None when
+    that host has no dot, which never resolves."""
+    names = _LOOKUP.findall(lowered)
+    if any("." not in name for name in names):
+        return None
+    return f"{_DNS} for {names[0]}" if names else _DNS
 
 
 # Where each retry's line is also saved, beside the lines the command's screen prints.

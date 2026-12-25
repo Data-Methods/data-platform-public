@@ -49,20 +49,19 @@ LABEL_STYLES = {
 }
 # Outcome words, grouped by colour. They include a step's endings, `no-changes`, `changes`,
 # `deferred`, `blocked` and `error`, a check's, `passed` and `not-used`, and the words a check
-# that didn't pass is shown in, which say whether it blocks. The screen says them in plain words
-# (`said`).
+# that didn't pass is shown in, which say whether it blocks, one that flags a fault or one nothing
+# checks. The screen says them in plain words (`said`).
 DONE = (
     "applied",
     "no change",
     "no-changes",
     "passed",
-    "passed (waived)",
     "converged",
     "complete",
     "standing by",
 )
 CHANGE = ("change", "changes", "deferred", "stopped", "pending")
-WAITING = (*WAITING_FOR.values(), "not passed, non-blocking")
+WAITING = (*WAITING_FOR.values(), "not passed, non-blocking", "flagged", "not checked")
 FAILURE = (
     "failed",
     "blocked",
@@ -683,11 +682,12 @@ class Screen:
         for label, text in rows:
             self.print(Line(text, label.ljust(width), LABEL_STYLES.get(label)))
 
-    def header(self, *first: str, works_on: str = "") -> None:
+    def header(self, *first: str, works_on: str = "", listed: Sequence[str] = ()) -> None:
         """Print the command's opening below a blank line, apart from the command typed: ``first``,
         such as the instance and what the platform runs, a line each, then what the command works
-        on, when it works on a change, and a blank line. Each shows once, so a command that asks what
-        to work on first says it once it knows, below a blank line."""
+        on, when it works on a change, with ``listed``, such as the templates it takes at a source,
+        a line each below it, and a blank line. Each shows once, so a command that asks what to work
+        on first says it once it knows, below a blank line."""
         if first and not self._opened:
             self._opened = True
             self.blank()
@@ -699,7 +699,9 @@ class Screen:
             self._works_on = True
             if not self._header_last:
                 self.blank()
-            self.print(Text(works_on))
+            self.print(Text(f"{works_on}:" if listed else works_on))
+            for item in listed:
+                self.print(Text(f"- {item}"))
             self.blank()
 
     def stage(self, title: str) -> None:
@@ -804,15 +806,6 @@ class Screen:
         return self._answered(
             lambda: keys.choose("".join(key for key, _ in choices)), then=replaced
         )
-
-    def menu(self, title: str, choices: list[tuple[str, str]]) -> str:
-        """A keypress among choices, one a line, under what's being asked."""
-        self.read()
-        self.blank()
-        self.print(Text(title, style="bold"))
-        for key, label in choices:
-            self.print(Text.assemble("  ", (key, "bold"), f"  {label}"))
-        return self._answered(lambda: keys.choose("".join(key for key, _ in choices)))
 
     def secret(self, label: str) -> str:
         """A hidden prompt: what's typed is never shown."""

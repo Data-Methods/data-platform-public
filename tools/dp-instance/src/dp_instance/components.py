@@ -25,11 +25,11 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
 import threading
-import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -38,8 +38,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import jobs, processes, transient
-from .outcome import ERROR, EXIT_CODES, USAGE, Stop, failed, waiting
+from . import clock, jobs, processes, transient
+from .outcome import ERROR, EXIT_CODES, USAGE, SignIn, Stop, failed, waiting
+from .record import outlast_a_hold
 
 WINDOWS_FILE_LOCK = "os error 1224"
 # The reason a retry's line gives.
@@ -49,13 +50,23 @@ UV_FAILED = 2
 UV_ERROR = "error: "
 UV_CAUSE = "  cause: "
 UV_HINT = "hint: "
+# uv's words for a program that couldn't start, with the program, and the cause Windows gives when
+# it refused.
+UV_NOT_STARTED = re.compile(
+    r"Failed to (?:spawn:|query Python interpreter at|run) `?(?P<program>[^`]+)`?$"
+)
+WINDOWS_ACCESS_DENIED = f"(os error {processes.ACCESS_DENIED})"
 # The Azure CLI's message when its token cache has lost the signed-in account, which several of
 # its processes refreshing the cache at once can cause; and the command that renews the sign-in.
 AZURE_TOKEN_CACHE = "does not exist in msal token cache"
 AZ_LOGIN = "az login"
+# The engine's words for an Azure command that failed because its sign-in needs renewing.
+SIGN_IN = "sign-in needs renewing"
 # Result reasons dp-instance acts on: wrong usage (`USAGE`), and a secret the component doesn't
 # declare.
 NOT_MINE = "not-mine"
+# The event a component says what it waits for with, its message null once the wait is over.
+PROGRESS = "progress"
 # Commands that only read, so one the token cache failed is safe to run once more.
 READS = (("steps",), ("outputs", "aggregate"), ("repo", "adoption"), ("preflight",), ("plan",))
 # Checked before each call while the command holds the run lock.
@@ -170,6 +181,11 @@ def interrupted() -> None:
     _ended(live)
 
 
+def stopping() -> bool:
+    """Whether an interrupt is stopping the command."""
+    return _stopping
+
+
 def no_interrupt() -> None:
     """Clear an earlier interrupt, so the next command's processes start."""
     global _stopping
@@ -263,6 +279,15 @@ def uv_error(stderr: list[str]) -> list[str] | None:
     return chain if all(line.startswith(UV_HINT) for line in rest) else None
 
 
+def refused_by_windows(chain: list[str]) -> str | None:
+    """The program uv's own error says Windows refused to start, if it says so. An access-denied
+    file isn't one, nor is another platform's error 5."""
+    if sys.platform != "win32" or len(chain) < 2 or WINDOWS_ACCESS_DENIED not in chain[-1]:
+        return None
+    found = UV_NOT_STARTED.search(chain[-2])
+    return found["program"] if found else None
+
+
 def file_in_use_before_start(code: int, stderr: list[str]) -> bool:
     """Whether uv failed on a Windows file lock (os error 1224) before its command started.
 
@@ -300,17 +325,42 @@ def built(clis: Sequence[Cli]) -> None:
 
 
 class Log:
-    """A run's full log: every command, and every line it wrote. Never what it was given."""
+    """A run's full log: every command, and every line it wrote. Never what it was given.
+
+    A line that can't be written, as on a full disk, is left out, and the run goes on: a reader
+    that stopped at one would leave its component waiting to write its next line for good.
+    """
 
     def __init__(self, path: Path | None):
         self.path = path
-        self._lock = threading.Lock()
+        # Re-entrant, since an interrupt's handler writes a line on the main thread, which may be
+        # writing one already.
+        self._lock = threading.RLock()
+        self._refused = False
 
     def write(self, line: str) -> None:
-        if self.path is None:
+        path = self.path
+        if path is None:
             return
-        with self._lock, self.path.open("a", encoding="utf-8") as stream:
-            stream.write(line.rstrip("\n") + "\n")
+
+        def append() -> None:
+            with self._lock, path.open("a", encoding="utf-8") as stream:
+                stream.write(line.rstrip("\n") + "\n")
+
+        try:
+            if self._refused:
+                # Waited for once already, so the lines after it don't wait again.
+                append()
+            else:
+                outlast_a_hold(append)
+        except OSError as error:
+            with self._lock:
+                first, self._refused = not self._refused, True
+            if first:
+                transient.show(
+                    f"{path} can't be written: {error.strerror or error}. The run goes on; its log "
+                    "lacks what couldn't be written."
+                )
 
     def command(self, cwd: Path, argv: list[str]) -> None:
         self.write(f"== {datetime.now().isoformat(timespec='seconds')} {cwd}$ {' '.join(argv)}")
@@ -338,7 +388,7 @@ class Call:
     """One component process: its result, the events it wrote and its human lines.
 
     Its status is its result's own, whatever its exit code; a sign-in to renew is an `error`
-    whose `waiting` names the command. A command that wrote no result, such as `steps --json`,
+    that carries `waiting`. A command that wrote no result, such as `steps --json`,
     is `done` at exit code 0, and otherwise `failed`. `temporary` is the kind of temporary failure
     a failed result names, after the engine's own retries.
     """
@@ -362,6 +412,14 @@ class Call:
             and (step is None or event.get("step") == step)
         ]
 
+    @property
+    def sign_in(self) -> SignIn | None:
+        """The sign-in to renew it ended on: an `error` or a wait that carries `waiting`. A
+        `changes` result that carries `waiting` is work still running, not a sign-in."""
+        if self.waiting and self.status in (ERROR, "waiting"):
+            return SignIn(self.waiting.get("command"))
+        return None
+
     def excerpt(self, lines: int = 15) -> list[str]:
         return [line for line in self.stderr if line.strip()][-lines:]
 
@@ -378,6 +436,9 @@ class Call:
             text = chain[0].removeprefix(UV_ERROR)
             if len(chain) > 1:
                 text += f": {chain[-1].removeprefix(UV_CAUSE)}"
+            program = refused_by_windows(chain)
+            if program is not None:
+                text += f". {processes.blocked(program)}"
         else:
             last = self.excerpt(1)
             text = last[0] if last else f"exit code {self.code}"
@@ -441,7 +502,8 @@ class Cli:
                 # An interrupt is stopping the command: nothing more starts.
                 raise KeyboardInterrupt
         self.log.command(self.checkout, argv)
-        started = time.monotonic()
+        # Through the clock, so a test's step times are its own.
+        started = clock.monotonic()
         try:
             process = subprocess.Popen(
                 argv,
@@ -457,7 +519,8 @@ class Cli:
                 start_new_session=True,
             )
         except OSError as error:
-            raise failed(f"{self.command} could not start: {error.strerror or error}.") from None
+            why = processes.not_started(error, argv[0])
+            raise failed(f"{self.command} could not start: {why}.") from None
         with _live_lock:
             if sys.platform == "win32":
                 # Before `uv run` starts its command, which joins the job with it.
@@ -470,6 +533,12 @@ class Cli:
                 _interrupt(process)
         try:
             return self._read(process, started, stdin, on_event, on_line)
+        except BaseException:
+            # Whatever cut the reading short, such as a full disk, the component finishes what it
+            # started before the command ends and lets go of the run lock.
+            _interrupt(process)
+            _ended([process])
+            raise
         finally:
             with _live_lock:
                 _live.discard(process)
@@ -577,7 +646,7 @@ class Cli:
             status = result["status"]
         else:
             status = "done" if code == 0 else "failed"
-        call = Call(status, code, result, events, human, "".join(raw), time.monotonic() - started)
+        call = Call(status, code, result, events, human, "".join(raw), clock.monotonic() - started)
         call.waiting = (result or {}).get("waiting") or {}
         return call, not emitted and file_in_use_before_start(code, human)
 

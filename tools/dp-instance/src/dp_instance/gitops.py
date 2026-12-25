@@ -56,6 +56,11 @@ CONFIRM_HOST_KEY = (
     f"its ED25519 fingerprint is `{TEMPLATE_HOST_KEY_FINGERPRINT}`, then run this command again. "
     "A `Permission denied (publickey)` after you answer is expected."
 )
+# Each half of the identity Git commits with, and the command that sets it.
+IDENTITY = {
+    "user.name": 'git config --global user.name "<your name>"',
+    "user.email": 'git config --global user.email "<your email>"',
+}
 # The first Git version that reads configuration from `GIT_CONFIG_COUNT` in its environment.
 CONFIGURATION_ENVIRONMENT = (2, 31)
 
@@ -223,12 +228,51 @@ def origin(path: Path) -> str | None:
     return (found.stdout.strip() or None) if found.ok else None
 
 
+# What brings a checkout's `main` up to date from any branch, with or without an upstream; a pull
+# on another branch would merge `main` into it.
+UPDATE_MAIN = "git switch main, then git pull origin main"
+
+
+def track_main(path: Path) -> None:
+    """Make the checkout's `main` track `origin`'s, as a clone's does, so `git pull` brings it up
+    to date."""
+    # Written as config, since `origin` may hold no `main` until the checkout's first push.
+    git("config", "branch.main.remote", "origin", cwd=path)
+    git("config", "branch.main.merge", "refs/heads/main", cwd=path)
+
+
 def author_email(path: Path) -> str | None:
     """The email Git authors a commit with here, from its configuration or environment; None
     when it has none."""
     found = git("var", "GIT_AUTHOR_IDENT", cwd=path, check=False)
     email = re.search(r"<([^>]*)>", found.stdout) if found.ok else None
     return (email.group(1).strip() or None) if email else None
+
+
+def check_identity(copies: Collection[Path]) -> None:
+    """Stop when Git has no name or no email for a commit in one of ``copies``, naming the
+    commands that set what is missing."""
+    missing = [
+        setting
+        for setting in IDENTITY
+        if not all(_identified(folder, setting) for folder in copies)
+    ]
+    if missing:
+        commands = " and ".join(f"`{IDENTITY[setting]}`" for setting in missing)
+        raise failed(
+            f"Git has no {' and no '.join(missing)} to commit with. Run {commands}, then run this "
+            "command again."
+        )
+
+
+def _identified(path: Path, setting: str) -> bool:
+    """Whether Git finds ``setting`` for a commit here, as `git commit` itself looks for it."""
+    # Git names only the first half it lacks, so it is given the other.
+    given = [part for other in IDENTITY if other != setting for part in ("-c", f"{other}=given")]
+    return all(
+        git(*given, "var", identity, cwd=path, check=False).ok
+        for identity in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT")
+    )
 
 
 def show(path: Path, revision: str, file: str) -> str | None:

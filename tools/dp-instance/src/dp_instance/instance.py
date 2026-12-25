@@ -156,9 +156,9 @@ def walked(copies: Mapping[str, Path]) -> tuple[Repository, ...]:
             else ("'s repositories aren't", "they're", "they aren't, they were")
         )
         raise failed(
-            f"{' and '.join(unmapped)}{whose} in this workspace. If {it} on GitHub, run git pull in "
-            f"the Infrastructure checkout, then dp-instance setup. If {was} added from another "
-            "workspace: apply from there, or revert the entry."
+            f"{' and '.join(unmapped)}{whose} in this workspace. If {it} on GitHub, in the "
+            f"Infrastructure checkout run {gitops.UPDATE_MAIN}, then dp-instance setup. If {was} added "
+            "from another workspace: apply from there, or revert the entry."
         )
     return narrowed(of(copies), members)
 

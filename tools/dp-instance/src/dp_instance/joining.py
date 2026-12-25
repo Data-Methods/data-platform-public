@@ -2,7 +2,8 @@
 others, list it in the Membership List and add the checkout to the repository map.
 
 The template comes at the instance's own release, the one `main` records, or with `--source` at
-a commit of its Development Repository, with its sample configuration in `config/`. Its components
+a commit of its Development Repository, with its sample configuration in `config/`, which takes the
+instance's key, tenant and state account and the repository's address. Its components
 are the ones its new checkout's template manifest lists. The entry in `components.json` is the
 change that adds the component: a plan plans the component from its checkout's `main`, and the
 apply creates its repository. A repository a destroy kept, whose `main` names this instance and
@@ -119,7 +120,8 @@ def init(
     screen.header(
         instance.key,
         runs,
-        works_on=running.works_on(f"Adding {template}", targets.title(manifest), runs),
+        works_on=running.works_on(f"Adding {template}", manifest, runs),
+        listed=targets.sources(manifest),
     )
     screen.begin("the checkout")
     infrastructure = instance.infrastructure.stored
@@ -152,22 +154,29 @@ def init(
         check,
     )
     ((keys, entries),) = joined
-    try:
+    with new_checkout.removed_on_failure(destination):
         if held_main:
             new_checkout.on_kept(destination, address)
-        elif gitops.origin(destination) is None:
-            gitops.git("remote", "add", "origin", address, cwd=destination)
+        else:
+            if gitops.origin(destination) is None:
+                gitops.git("remote", "add", "origin", address, cwd=destination)
+            gitops.track_main(destination)
         screen.labelled("Origin:", address)
-        new_checkout.sample(screen, destination, instance.key)
+        location = session.located().location
+        known = {
+            "component_setup.json": {
+                "tenant_id": location.tenant,
+                "state_storage_account_id": location.account_id,
+            },
+            "source_control.json": {"url": address},
+        }
+        new_checkout.sample(screen, destination, instance.key, known)
         if held_main:
-            gitops.git("add", "--all", cwd=destination)
-            gitops.git(
-                "commit",
-                "--quiet",
-                "-m",
+            new_checkout.commit_kept(
+                destination,
                 f"{targets.title(manifest)}: the template on the kept repository, its "
                 "configuration kept",
-                cwd=destination,
+                manifest.platform_version,
             )
         if entries:
             listed.write(entries)
@@ -182,22 +191,33 @@ def init(
             )
         )
         screen.labelled("Mapped:", str(instance.save()))
-    except BaseException:
-        try:
-            gitops.remove(destination)
-        except OSError:
-            pass  # the next run names the folder that is in its way
-        raise
+    title, release = targets.title(manifest), targets.release(manifest)
     message = (
-        f"{template} is set up at the instance's {targets.title(manifest)}. Commit "
+        f"{template} is set up at the instance's {title}. Commit "
         f"its entry in {infrastructure} on a branch, set your own values in the checkout's config/, "
         "and commit it to the checkout's main."
         if not held_main
-        else f"{template} is set up at the instance's {targets.title(manifest)} on its kept "
+        else f"{template} is set up at the instance's {title} on its kept "
         f"repository, its config/ kept. Commit its entry in {infrastructure} on a branch, and "
         "commit any change to the checkout's config/ to its main."
     )
-    screen.ending(NO_CHANGES, message)
+    shown = (
+        targets.said(
+            f"{template} is set up at the instance's {release}",
+            manifest,
+            f"Commit its entry in {infrastructure} on a branch, set your own values in the "
+            "checkout's config/, and commit it to the checkout's main.",
+        )
+        if not held_main
+        else targets.said(
+            f"{template} is set up at the instance's {release} on its kept repository, its "
+            "config/ kept",
+            manifest,
+            f"Commit its entry in {infrastructure} on a branch, and commit any change to the "
+            "checkout's config/ to its main.",
+        )
+    )
+    screen.ending(NO_CHANGES, shown)
     detail = {
         "template": template,
         "platform_version": manifest.platform_version,

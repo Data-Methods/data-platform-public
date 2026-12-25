@@ -1,10 +1,9 @@
 """This dp-instance's version.
 
 dp-instance's version is set in `tools/dp-instance/pyproject.toml` and published as the tag
-`dp-instance/X.Y.Z` on data-platform-public. A release whose manifest names contract numbers
-this version doesn't read, or an oldest dp-instance newer than this one,
-is refused, naming the version that runs it. dp-instance never replaces itself while a command
-runs a release.
+`dp-instance/X.Y.Z` on data-platform-public. A release whose manifest is at a schema this version
+doesn't read, or names a newer dp-instance, is refused, naming the version that runs it.
+dp-instance never replaces itself while a command runs a release.
 """
 
 from __future__ import annotations

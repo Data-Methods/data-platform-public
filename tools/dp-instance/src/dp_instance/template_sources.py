@@ -10,7 +10,6 @@ goes, with its environment.
 
 from __future__ import annotations
 
-import shutil
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +17,7 @@ from pathlib import Path
 
 from . import gitops, targets, template_access
 from .instance import Instance, SourceRecord
-from .manifest import Entry, Manifest, Releases, base, version_key
+from .manifest import Entry, Manifest, Releases, version_key
 from .outcome import Stop, failed
 
 # Where a template bundles the Template Engine.
@@ -187,28 +186,21 @@ def fetch_all(repositories: Sequence[str], fetch_one: Callable[[str], bool]) -> 
 
 
 def copy_notes(
-    releases: Releases,
-    target: str,
-    start: str | None,
-    sources: dict[str, Path],
-    destination: Callable[[str, str], Path],
+    releases: Releases, target: str, start: str | None, destination: Callable[[str], Path]
 ) -> list[Path]:
-    """Copy each template's release notes for the published Platform Versions after ``start`` up
-    to ``target``, in version order; the files copied. A candidate's notes are its release's.
-    ``sources`` maps each template to its source at the target. Without ``start``, only the
-    target's notes are copied."""
-    release = base(target)
+    """Copy the release notes of each published Platform Version after ``start`` up to
+    ``target``, in version order, into ``destination``'s file for each; the files copied.
+    Without ``start``, only the target's are copied; a candidate has none of its own."""
     versions = [
         version
         for version in releases.published()
-        if start is not None
-        and version_key(base(start)) < version_key(version) < version_key(release)
-    ] + [release]
+        if (start is None and version == target)
+        or (start is not None and version_key(start) < version_key(version) <= version_key(target))
+    ]
     copied = []
     for version in versions:
-        for repository, source in sources.items():
-            found = source / "docs" / "releases" / f"{version}.md"
-            if found.is_file():
-                copied.append(destination(repository, version))
-                shutil.copyfile(found, copied[-1])
+        found = releases.notes(version)
+        if found is not None:
+            copied.append(destination(version))
+            copied[-1].write_text(found, encoding="utf-8", newline="")
     return copied

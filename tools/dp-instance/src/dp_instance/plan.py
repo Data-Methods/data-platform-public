@@ -11,7 +11,8 @@ The screen shows the plan's report, as the apply's question shows it, without th
 writes it, in your comment on each open pull request of the target or branch, and only while
 each holds exactly what was planned.
 
-`--step` plans one step alone, named in full or by its name alone when only one step has it, and
+`--step` plans one step alone, named as a plan prints it or by its name alone when only one step
+has it, and
 `--component` one component's steps alone (`one_component`).
 """
 
@@ -39,10 +40,11 @@ from .active import Held, Standing
 from .components import Log
 from .description import comment as plan_comment
 from .manifest import Manifest
-from .outcome import ERROR, Result, Stop, failed
+from .outcome import ERROR, Result, Stop
 from .preparing import Preparing, branch_refs, build
 from .record import Record, now, runs_folder
 from .session import Session
+from .walk.plan_pass import step_name
 from .walk.planning import Ending, Planning, end, planned_ending
 
 COMMAND = "dp-instance plan"
@@ -65,6 +67,8 @@ class Subject:
     mains: dict[str, str]
     # Each repository read at another commit than `main`.
     change: tuple[str, ...] = ()
+    # Each template the target takes at a source, which its plan comment lists.
+    sources: tuple[str, ...] = ()
 
     def describe(self) -> dict:
         return {"branch": self.branch, "commits": self.commits, "change": list(self.change)}
@@ -96,10 +100,7 @@ def on_branch(
             raise no_branch(branch, command)
         commits.update(found)
     for name, copy in copies.items():
-        try:
-            places.checkout(copy, commits[name], LOCAL if commits[name] != mains[name] else "main")
-        except places.Missing as missing:
-            raise failed(f"{missing}; nothing has changed.") from None
+        places.checkout(copy, commits[name], LOCAL if commits[name] != mains[name] else "main")
     change = tuple(name for name in commits if commits[name] != mains[name])
     return Subject(f"branch {branch}" if branch else "main", branch, commits, copies, mains, change)
 
@@ -276,7 +277,15 @@ def post(
                 moved.append(item["url"])
                 continue
             text = plan_comment(
-                report, merged, planned.said, command, urls, item["url"], lines, notes
+                report,
+                merged,
+                planned.said,
+                command,
+                urls,
+                item["url"],
+                lines,
+                notes,
+                planned.sources,
             )
             if text is None:
                 screen.note(
@@ -310,7 +319,7 @@ def plan(
     update_prs: bool = False,
     component: str | None = None,
 ) -> Result:
-    with places.plan_copies(session.instance) as kind:
+    with places.own_set(session.instance, places.PLAN) as kind:
         return _plan(
             session,
             kind,
@@ -343,6 +352,8 @@ def _plan(
         option = f"--branch {branch}"
     else:
         option = ""
+    if to == targets.MAIN:
+        to, sources = None, targets.at_main(instance.components)
     command = " ".join(item for item in (COMMAND, option) if item)
     if option:
         github.check_signed_in(
@@ -352,6 +363,8 @@ def _plan(
         mains, copies = fetched(session, kind)
     target = None
     if to is not None or sources:
+        # It builds the target, which commits.
+        gitops.check_identity(copies.values())
         with screen.busy("Reading the target"):
             target, held, standing = target_of(session, to, sources, copies)
     planned = on_branch(mains, copies, branch, command)
@@ -376,8 +389,8 @@ def _plan(
         by=session.operator["who"],
         **({"command": command} if option else {}),
     )
-    record.manifest_path.write_text(manifest.text, encoding="utf-8")
     session.name(record)
+    record.manifest_path.write_text(manifest.text, encoding="utf-8")
     pulls: list[dict] = []
     notes: list[str] = []
     if target is not None:
@@ -389,7 +402,15 @@ def _plan(
         if update_prs:
             pulls, kept = built_pulls(session, building, built, option, sources)
         commits = {**mains, **built, **kept}
-        planned = Subject(targets.title(target), None, commits, copies, mains, tuple(built))
+        planned = Subject(
+            targets.release(target),
+            None,
+            commits,
+            copies,
+            mains,
+            tuple(built),
+            tuple(targets.sources(target)),
+        )
     else:
         notes = behind_notes(session, planned) if branch is not None else []
         if update_prs:
@@ -401,14 +422,14 @@ def _plan(
     record.save()
     planning = Planning(session, record, manifest, planned.copies, outputs=outputs)
     runs_now = running.said(instance, session.releases, outputs, planned.copies)
-    doing = f"Planning {planned.said}"
     screen.header(
         instance.key,
         runs_now,
-        # A target's title names its release already.
-        works_on=doing
+        # A target's heading names its release already.
+        works_on=f"Planning {targets.release(target)}"
         if target is not None
-        else running.works_on(doing, targets.title(manifest), runs_now),
+        else running.works_on(f"Planning {planned.said}", manifest, runs_now),
+        listed=targets.sources(manifest),
     )
     screen.run_record(planning.relative(record.folder) + "/")
     screen.emit(
@@ -435,7 +456,8 @@ def _plan(
         node = planning.node(step)
         step = node.id
         screen.note(
-            f"Plans {step} alone, as things stand, whatever the steps it depends on would change."
+            f"Plans {step_name(0, step)} alone, as things stand, whatever the steps it depends on "
+            "would change."
         )
         planning.open()
         found = [planning.alone(node)]

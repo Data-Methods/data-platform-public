@@ -12,7 +12,7 @@ Version, as an upgrade merged in part leaves, is refused.
 With `--component` it plans and applies that component's steps alone (`one_component`): the
 components it left out stay behind `main`. With `--step` it plans and applies one step alone the
 same way, and records no applied commit, which only an apply of the whole component records. A
-step is named in full, or by its name alone when only one step has it.
+step is named as a plan prints it, or by its name alone when only one step has it.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 
 from . import active, applied, installed, one_component, places, running, targets
-from .components import Log
+from .components import SIGN_IN, Log
 from .instance import listed_components
 from .outcome import CHANGES, ERROR, NO_CHANGES, Result, Stop
 from .record import Record, now, runs_folder
@@ -28,7 +28,8 @@ from .screen import grouped
 from .session import Session
 from .walk.applying import APPROVED_DESTROYS, INTERRUPTED, Applying
 from .walk.graph import Graph
-from .walk.planning import Ending, Planning, discard_saved, end
+from .walk.plan_pass import step_name
+from .walk.planning import Ending, Planning, discard_left, discard_plans, end
 
 # The command, as a stop that needs a person names it to run next.
 COMMAND = "dp-instance apply"
@@ -68,7 +69,7 @@ def _alone(
     """The graph an apply of one component or one step walks, each component it reads that isn't
     at `main` named, and the record of the components it leaves behind."""
     graph = one_component.steps(whole, key, step)
-    what_alone = step or f"{key}'s steps"
+    what_alone = step_name(0, step) if step else f"{key}'s steps"
     session.screen.note(
         f"Applies {what_alone} alone, against what the components it reads from have published."
     )
@@ -92,7 +93,8 @@ def _left_behind(
     record those nothing else shows as pending.
 
     Outputs that can't be compared, as after an interrupt, leave the components recorded before
-    the walk, and a line says so. The ending is otherwise the walk's own.
+    the walk, and a line says so, unless the run failed and they couldn't be compared for a
+    sign-in to renew. The ending is otherwise the walk's own.
     """
     screen = session.screen
     component = readers.key
@@ -117,7 +119,9 @@ def _left_behind(
     except Stop as stop:
         why = stop.message.rstrip(".")
         ending.detail["behind_uncompared"] = {"recorded": readers.recorded, "message": why}
-        if readers.recorded:
+        # A run that fails on the same sign-in already says what to do.
+        signed_out = ending.status == ERROR and SIGN_IN in stop.message
+        if readers.recorded and not signed_out:
             names, are = _are(readers.recorded)
             screen.blank()
             screen.note(
@@ -187,18 +191,18 @@ def apply(session: Session, component: str | None = None, step: str | None = Non
         main=commits,
         started_by={**session.operator, "at": now()},
     )
+    session.name(record)
     record.manifest_path.write_text(manifest.text, encoding="utf-8")
     # An apply cut off before its `finally` ran, as by a power cut, can leave its saved plans.
-    for run_folder in runs_folder(instance.state).glob("*/"):
-        discard_saved(run_folder)
-    session.name(record)
+    discard_left(runs_folder(instance.state))
     with screen.busy("Reading the Component Outputs"):
         outputs = applied.attempt(instance, copies, Log(record.log_path))
     runs_now = running.said(instance, session.releases, outputs, copies)
     screen.header(
         instance.key,
         runs_now,
-        works_on=running.works_on("Applying main", targets.title(manifest), runs_now),
+        works_on=running.works_on("Applying main", manifest, runs_now),
+        listed=targets.sources(manifest),
     )
     session.say_on_lock(runs_now)
     merged = running.merged(instance, outputs, copies, commits)
@@ -230,7 +234,7 @@ def apply(session: Session, component: str | None = None, step: str | None = Non
         if key is not None:
             graph, readers = _alone(session, whole, key, step, at, commits)
         planning.open()
-        planned = planning.run(graph)
+        planned = planning.run(graph, renewing=True)
         summary = {
             "run": record.id,
             "dp_instance": installed.version(),
@@ -273,5 +277,5 @@ def apply(session: Session, component: str | None = None, step: str | None = Non
             _left_behind(session, planning, whole, before, commits, readers, ending)
         ending.detail.update(merged.describe())
     finally:
-        discard_saved(record.folder)
+        discard_plans(record.folder)
     return end(planning, "apply", ending, planned=False)

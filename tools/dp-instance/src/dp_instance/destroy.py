@@ -9,10 +9,11 @@ It works in its own copies of `main`, as `apply` does, and refuses before planni
 an upgrade is merged in part or before the initial deployment has moved its Terraform state. It
 refuses a component's destroy while another deployed component reads what it removes. It plans
 each step's destroy, saving the plan, shows every destroy in one report with each step left
-standing that reads what it destroys, and asks once; `--auto-approve --approve-destroys` answers
-without a terminal. Then it applies each destroy in the same order (`walk.applying`) and, after a
-component's last step under `--component` or `--instance`, deletes its record from the Component
-Outputs, which Infrastructure's never is. No saved plan is left, however it ends.
+standing that reads what it destroys, and asks about them together, then again about each destroy
+it can only plan in its turn; `--approve-destroys` answers for a person. Then it applies each
+destroy in the same order (`walk.applying`) and, after a component's last step under `--component`
+or `--instance`, deletes its record from the Component Outputs, which Infrastructure's never is. No
+saved plan is left, however it ends.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from .session import Session
 from .walk import destroying
 from .walk.applying import APPROVED_DESTROYS, Applying
 from .walk.graph import graph
-from .walk.planning import Planning, discard_saved, end
+from .walk.planning import Planning, discard_left, discard_plans, end
 
 COMMAND = "dp-instance destroy"
 
@@ -189,10 +190,9 @@ def destroy(
         main=commits,
         started_by={**session.operator, "at": now()},
     )
-    record.manifest_path.write_text(manifest.text, encoding="utf-8")
-    for run_folder in runs_folder(instance.state).glob("*/"):
-        discard_saved(run_folder)
     session.name(record)
+    record.manifest_path.write_text(manifest.text, encoding="utf-8")
+    discard_left(runs_folder(instance.state))
     with screen.busy("Reading the Component Outputs"):
         outputs = applied.attempt(instance, copies, Log(record.log_path))
     # Infrastructure, which the Client Infrastructure Repository's owner is.
@@ -207,7 +207,8 @@ def destroy(
     screen.header(
         instance.key,
         runs_now,
-        works_on=running.works_on("Destroying", targets.title(manifest), runs_now),
+        works_on=running.works_on("Destroying", manifest, runs_now),
+        listed=targets.sources(manifest),
     )
     session.say_on_lock(runs_now)
     screen.run_record(session.relative(record.folder) + "/")
@@ -248,18 +249,18 @@ def destroy(
             record.data[APPROVED_DESTROYS] = []
         record.save()
         planning.open()
-        planned = planning.run(walked)
+        planned = planning.run(walked, renewing=True)
         ending = Applying(
             planning,
             walked,
             planned,
             command=command,
-            auto_approve=session.options.auto_approve,
+            auto_approve=session.options.approve_destroys,
             approve_destroys=session.options.approve_destroys,
             marking=False,
             deregistering=deregistering,
             destroying=True,
         ).walk()
     finally:
-        discard_saved(record.folder)
+        discard_plans(record.folder)
     return end(planning, "destroy", ending, planned=False)

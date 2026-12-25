@@ -21,15 +21,16 @@ from functools import partial
 from pathlib import Path
 from typing import cast
 
-from .. import components, declaration
+from .. import clock, components, declaration
 from ..components import Call
-from ..outcome import CHANGE, CHANGES, CHECK, DEFERRED, ERROR, NO_CHANGES, Left, Stop
+from ..outcome import CHANGE, CHANGES, CHECK, DEFERRED, ERROR, NO_CHANGES, Left, SignIn, Stop
 from ..processes import STEPS_AT_ONCE
+from ..record import now
 from ..sequence import Node
 from .graph import Graph
 
-# How a check ends, besides a step's own endings, and how each of its items ends: `waived` for
-# a placeholder, which nothing checks yet.
+# How a check ends, besides a step's own endings, and how each of its items ends: `waived` for a
+# placeholder, which nothing checks yet, or, with what was found, for a fault it only flags.
 PASSED = "passed"
 NOT_PASSED = "not-passed"
 WAIVED = "waived"
@@ -45,6 +46,10 @@ NOT_USED = "not-used"
 # How the screen says a check didn't pass, wherever it shows it: whether it blocks.
 NOT_PASSED_BLOCKING = "not passed, blocking"
 NOT_PASSED_NON_BLOCKING = "not passed, non-blocking"
+# How the screen says a check passed that flags a fault, which holds nothing back, and one with an
+# item nothing checks.
+FLAGGED = "flagged"
+NOT_CHECKED = "not checked"
 # What a step's ending means for the steps that depend on it: they go on, are deferred behind
 # it, or are held back.
 GO = "go"
@@ -74,6 +79,17 @@ def named(node: Node) -> str:
     return step_name(node.place, node.id)
 
 
+def flags(item: dict) -> bool:
+    """Whether a check's item is a fault it flags without holding anything back: waived, with what
+    was found. A waived one that says nothing is one nothing checks."""
+    return item.get("result") == WAIVED and bool(item.get("found"))
+
+
+def unchecked(item: dict) -> bool:
+    """Whether a check's item is work nothing checks, so nobody knows here whether it is done."""
+    return item.get("result") == WAIVED and not item.get("found")
+
+
 @dataclass
 class Planned:
     """How one step's plan ended, from which its screen lines, its event and `plan.json` are
@@ -101,12 +117,17 @@ class Planned:
     blocked: dict | None = None
     plan_file: Path | None = None
     seconds: float = 0.0
+    # When its plan started and ended, and how long it waited, ready, for one of the
+    # `STEPS_AT_ONCE` slots; a step not started has no times.
+    started_at: str | None = None
+    ended_at: str | None = None
+    slot_wait: float | None = None
     # Whether the configuration uses the step; its finished event says so when it doesn't.
     enabled: bool = True
-    # A refusal, like those `steps --json` gives, which ends the pass; and the command that
-    # renews an expired sign-in.
+    # A refusal, like those `steps --json` gives, which ends the pass; and the sign-in to renew
+    # it ended on.
     refusal: Stop | None = field(default=None, repr=False)
-    sign_in: str | None = None
+    sign_in: SignIn | None = None
 
     @property
     def id(self) -> str:
@@ -115,16 +136,21 @@ class Planned:
     @property
     def counted(self) -> str:
         """How a plan's summary counts it: a step the configuration switches off, with nothing
-        to change, as not used, and a check that didn't pass as it is shown."""
+        to change, as not used, a check that didn't pass or flags a fault as it is shown, and one
+        that passed with an item nothing checks as not checked."""
         if not self.enabled and self.status in QUIET:
             return NOT_USED
-        return self.shown or self.status
+        return self.shown or (NOT_CHECKED if self.unchecked else self.status)
 
     @property
     def shown(self) -> str | None:
-        """The words a check that didn't pass is shown in, which say whether it blocks; None for
-        any other ending."""
-        if not self.node.step.check or self.status != NOT_PASSED:
+        """The words a check that didn't pass is shown in, which say whether it blocks, or one
+        that passed and flags a fault; None for any other ending."""
+        if not self.node.step.check:
+            return None
+        if self.status == PASSED and any(map(flags, self.items)):
+            return FLAGGED
+        if self.status != NOT_PASSED:
             return None
         return NOT_PASSED_BLOCKING if self.node.blocks else NOT_PASSED_NON_BLOCKING
 
@@ -143,9 +169,9 @@ class Planned:
         )
 
     @property
-    def waived(self) -> bool:
-        """Whether it is a check that passed with an item waived."""
-        return self.status == PASSED and any(item.get("result") == WAIVED for item in self.items)
+    def unchecked(self) -> bool:
+        """Whether it is a check that passed with an item nothing checks."""
+        return self.status == PASSED and any(map(unchecked, self.items))
 
     @property
     def waits(self) -> str:
@@ -183,6 +209,9 @@ class Planned:
             "blocked": self.blocked,
             "plan_file": str(self.plan_file) if self.plan_file else None,
             "seconds": round(self.seconds, 1),
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "slot_wait": None if self.slot_wait is None else round(self.slot_wait, 1),
         }
 
 
@@ -286,7 +315,7 @@ def ending(node: Node, call: Call, plan_file: Path | None = None) -> Planned:
             message=said,
             seconds=call.seconds,
             refusal=refused,
-            sign_in=call.waiting.get("command"),
+            sign_in=call.sign_in,
         )
     event = events[-1]
     status, dependents = event.get("status"), event.get("dependents")
@@ -413,6 +442,23 @@ def _ahead(start: Callable[[Node], Planned], deferred: Planned) -> Planned:
     )
 
 
+def timed(work: Callable[[], Planned], waited: float) -> Planned:
+    """A step's plan with when it started and ended, and ``waited``, its wait for a slot."""
+    started = now()
+    found = work()
+    return replace(found, started_at=started, ended_at=now(), slot_wait=waited)
+
+
+def _ended(node: Node, work: Callable[[], Planned]) -> Planned:
+    """How a step's plan ended: a plan that stops ends the step in error, timed like any other,
+    and a lost run lock ends the pass too."""
+    try:
+        return work()
+    except Stop as stop:
+        lost = stop.detail.get("reason") == LOCK_LOST
+        return Planned(node, ERROR, HOLD, message=stop.message, refusal=stop if lost else None)
+
+
 @dataclass
 class _Pass:
     """One plan pass over a graph: the steps not started yet, those being planned, and how each
@@ -421,16 +467,21 @@ class _Pass:
     graph: Graph
     start: Callable[[Node], Planned]
     show: Callable[[Planned], None]
+    # Steps that have ended already, which the pass takes as they are and doesn't show again.
+    known: dict[str, Planned] = field(default_factory=dict)
     ended: dict[str, Planned] = field(init=False, default_factory=dict)
     # The steps not started yet, in the platform's order.
     waiting: list[Node] = field(init=False)
     running: dict[Future[Planned], Node] = field(init=False, default_factory=dict)
+    # When each step ready to start found every slot taken, by its id.
+    ready: dict[str, float] = field(init=False, default_factory=dict)
     # How many steps are shown, and the stop that ends the pass.
     shown: int = field(init=False, default=0)
     stopped: Stop | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
-        self.waiting = list(self.graph.nodes)
+        self.ended = dict(self.known)
+        self.waiting = [node for node in self.graph.nodes if node.id not in self.known]
 
     def settled(self, node: Node) -> bool:
         """Whether every step the node depends on has ended."""
@@ -449,6 +500,8 @@ class _Pass:
     def _launch(self, pool: ThreadPoolExecutor) -> None:
         """End or start each settled step, in the platform's order, starting as many as
         `STEPS_AT_ONCE` allows."""
+        # Read once, so a step that never waited records no wait.
+        at = clock.monotonic()
         # A step depends only on earlier steps, so one ended here settles those after it.
         for node in list(self.waiting):
             if not self.settled(node):
@@ -464,13 +517,17 @@ class _Pass:
                     if without is None
                     else partial(_ahead, self.start, without)
                 )
-                self.running[pool.submit(work)] = node
+                waited = at - self.ready.pop(node.id, at)
+                self.running[pool.submit(timed, partial(_ended, node, work), waited)] = node
+            else:
+                self.ready.setdefault(node.id, at)
 
     def _show_ready(self) -> None:
         """Show each step, in the platform's order, once it and every step before it has ended."""
         order = self.graph.nodes
         while self.shown < len(order) and order[self.shown].id in self.ended:
-            self.show(self.ended[order[self.shown].id])
+            if order[self.shown].id not in self.known:
+                self.show(self.ended[order[self.shown].id])
             self.shown += 1
 
     def _collect(self) -> None:
@@ -479,12 +536,7 @@ class _Pass:
         done, _ = wait(self.running, timeout=components.WAKE_SECONDS, return_when=FIRST_COMPLETED)
         for future in done:
             node = self.running.pop(future)
-            try:
-                found = future.result()
-            except Stop as stop:
-                if stop.detail.get("reason") == LOCK_LOST:
-                    self.stopped = self.stopped or stop
-                found = Planned(node, ERROR, HOLD, message=stop.message)
+            found = future.result()
             self.stopped = self.stopped or found.refusal
             self.ended[node.id] = found
 
@@ -505,13 +557,17 @@ class _Pass:
 
 
 def plan_pass(
-    graph: Graph, start: Callable[[Node], Planned], show: Callable[[Planned], None]
+    graph: Graph,
+    start: Callable[[Node], Planned],
+    show: Callable[[Planned], None],
+    known: dict[str, Planned] | None = None,
 ) -> list[Planned]:
     """Plan every step of ``graph``, `STEPS_AT_ONCE` at a time; each step's ending, in order.
 
     ``start`` runs on a worker thread, and ``show`` on this thread, in the platform's order. A
     step whose process can't start ends in error, and the pass goes on. A refusal, a lost run lock
     or an engine too old ends the pass: nothing more starts, the steps under way finish, and the
-    stop is raised. A step whose engine is too old isn't shown.
+    stop is raised. A step whose engine is too old isn't shown. The steps ``known`` holds have
+    ended already: the pass plans every other step, as though they had just ended so.
     """
-    return _Pass(graph, start, show).run()
+    return _Pass(graph, start, show, known or {}).run()

@@ -6,9 +6,9 @@ decision, dp-instance shows it and, once a person approves it at a terminal or `
 covers it, runs the command again with `--auto-approve`, which does exactly what was shown.
 Values are never printed.
 
-Each command holds the run lock and runs the components' commands in dp-instance's apply copies
-at `origin/main`, never your checkout, so a secret the release being applied adds is found. A
-supplied secret may also change by a new version written in Key Vault by any means; `reload`
+Each command holds the run lock, or goes on beside another's, and runs the components' commands in
+copies of its own at `origin/main`, never your checkout nor an apply's copies, so a secret the
+release being applied adds is found. A supplied secret may also change by a new version written in Key Vault by any means; `reload`
 then restarts the readers that are behind. Components answer by contract number 3: a decision
 to approve or values to supply end `changes`, and a secret a component doesn't declare ends in
 error, `not-mine`.
@@ -21,11 +21,11 @@ from dataclasses import dataclass, replace
 
 from rich.text import Text
 
-from . import active, declaration, prompts, record, targets
-from .components import NOT_MINE, Call, Cli, Log, built, each, usage
+from . import active, declaration, places, prompts, record, targets
+from .components import NOT_MINE, PROGRESS, Call, Cli, Log, built, each, usage
 from .instance import walked
 from .outcome import CHANGES, ERROR, NO_CHANGES, Result, Stop, failed, waiting
-from .screen import Screen
+from .screen import WORKING, Screen
 from .session import Session
 
 # The line a component prints for each secret whose readers it restarted.
@@ -50,7 +50,7 @@ def holders(session: Session, operation: str) -> tuple[list[Holder], record.Reco
     record.
     """
     with session.screen.busy("Fetching each repository"):
-        _, copies = session.mains()
+        _, copies = session.mains(session.own_set(places.SECRET))
     manifest, standing = targets.on_main(active.on_main(copies), session.releases)
     targets.refuse_older(session.releases, standing)
     run = record.Record.new(
@@ -170,6 +170,10 @@ def list_secrets(session: Session, name: str | None) -> Result:
     screen.header(session.instance.key)
     screen.begin("the secrets")
     secrets = _named(found, name) if name else _listing(session, found, "Reading")
+    for _, event in secrets:
+        if event.get("source") == "environment":
+            # The vault can still hold a version, whose age isn't the age of the value in use.
+            event["version_created"] = None
     if name:
         for holder, event in secrets:
             _show_secret(session.screen, holder, event)
@@ -193,6 +197,12 @@ def _supplier(event: dict) -> str:
     return "you" if event.get("supplied_by") == "you" else "the platform"
 
 
+def _changed(event: dict) -> str:
+    """The day, in UTC, a secret's current version was made; nothing where the vault holds none,
+    the environment supplies it or its component, of an earlier release, doesn't say."""
+    return str(event.get("version_created") or "")[:10]
+
+
 def _state(event: dict) -> Text:
     """A secret's state, coloured when it needs action."""
     state = str(event.get("state"))
@@ -200,9 +210,11 @@ def _state(event: dict) -> Text:
 
 
 def _show_secrets(screen: Screen, secrets: list[tuple[Holder, dict]]) -> None:
-    """Every secret under its component, a line each: its name, who supplies it and its state."""
+    """Every secret under its component, a line each: its name, who supplies it, the day it was
+    last changed and its state."""
     width = max(len(str(event.get("name"))) for _, event in secrets)
     supplier = max(len(_supplier(event)) for _, event in secrets)
+    changed = max(len(_changed(event)) for _, event in secrets)
     shown = None
     screen.blank()
     for holder, event in secrets:
@@ -212,6 +224,7 @@ def _show_secrets(screen: Screen, secrets: list[tuple[Holder, dict]]) -> None:
         screen.print(
             Text.assemble(
                 f"- {str(event.get('name')):<{width}}   {_supplier(event):<{supplier}}   ",
+                f"{_changed(event):<{changed}}   " if changed else "",
                 _state(event),
             )
         )
@@ -227,7 +240,8 @@ def _show_secrets(screen: Screen, secrets: list[tuple[Holder, dict]]) -> None:
 
 
 def _show_secret(screen: Screen, holder: Holder, event: dict) -> None:
-    """One secret in full: what it's for, where it's kept, who supplies and reads it, its state."""
+    """One secret in full: what it's for, where it's kept, who supplies and reads it, when
+    it was last changed and its state."""
     screen.blank()
     screen.print(Text(str(event.get("name")), style="bold"))
     if event.get("description"):
@@ -235,6 +249,8 @@ def _show_secret(screen: Screen, holder: Holder, event: dict) -> None:
     screen.labelled("Component:", holder.component)
     screen.labelled("Vault:", str(event.get("vault")))
     screen.labelled("Supplied by:", _supplier(event))
+    if _changed(event):
+        screen.labelled("Last changed:", _changed(event))
     screen.labelled("Read by:", ", ".join(event.get("readers") or []) or "nothing restarts for it")
     screen.labelled("State:", _state(event))
     if not event.get("rotatable"):
@@ -281,7 +297,11 @@ def _drive(
     approved = False
     while True:
         call = holder.cli.run(
-            *arguments, "--json", *(["--auto-approve"] if auto else []), stdin=values
+            *arguments,
+            "--json",
+            *(["--auto-approve"] if auto else []),
+            stdin=values,
+            on_event=lambda event: _waited(session.screen, event),
         )
         lines = [line.strip() for line in call.stderr if RESTARTED.fullmatch(line.strip())]
         restarted += lines
@@ -300,6 +320,12 @@ def _drive(
             session.screen.note(line)
         _approve(session, call, command, restarts)
         auto = approved = True
+
+
+def _waited(screen: Screen, event: dict) -> None:
+    """Say what the component says it waits for, such as a reader that restarts."""
+    if event.get("event") == PROGRESS:
+        screen.working(event.get("message") or WORKING)
 
 
 def _report(session: Session, holder: Holder, call: Call, command: str) -> Result:

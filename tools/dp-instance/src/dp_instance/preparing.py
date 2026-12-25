@@ -8,7 +8,9 @@ repository whose template's commit differs from the target's is built, on its br
 engine's `upgrade`, from the target's template source, then its components' `migrate`, from the
 copy's own code. Each runs in a process of its own, in the manifest's order, and neither asks or
 commits anything: dp-instance commits what each wrote, one commit for the upgrade and one per
-component for its migrate units (`generated`).
+component for its migrate units (`generated`). A repository going to its template's `main` whose
+configuration that template can't read, an unmerged schema raise, is put back first by reverting
+the source's own commits; one whose build would change only its record's commit is left as it is.
 
 A person commits to dp-instance's branches only values under `config/`, such as a setting a
 migrate unit left `null` for the instance's value; each such commit is put back onto the new
@@ -36,14 +38,15 @@ from . import (
     listing,
     places,
     processes,
+    sources,
     targets,
     template_sources,
 )
 from .active import Held, Standing
 from .components import Call, Cli, Log
 from .description import TOGETHER, composed, span
-from .instance import enabled_components, walked
-from .manifest import Manifest
+from .instance import SOURCE_RECORD, enabled_components, walked
+from .manifest import Manifest, notes_url
 from .outcome import CHANGE, CHANGES, ERROR, NO_CHANGES, Left, Result, Stop
 from .record import Record
 from .screen import grouped, link
@@ -248,8 +251,7 @@ class Preparing:
         self.committed: dict[str, list[dict[str, str]]] = {}
         self.restored: dict[str, list[str]] = {}
         self.removed: dict[str, list[str]] = {}
-        # The release notes this build copied, and their Platform Versions.
-        self.notes: list[str] = []
+        # The Platform Versions whose release notes this build copied.
         self.versions: list[str] = []
         # Each setting a migrate unit left `null` for the instance's value, by repository:
         # `{"file", "path"}` as the engine's `migrate` names it.
@@ -279,6 +281,7 @@ class Preparing:
         finally:
             places.remove_own(self.source(item.key) for item in self.repositories)
         self.migrate()
+        self.leave_unchanged()
 
     def built(self) -> dict[str, str]:
         """Each repository's built commit, where it differs from what it started at."""
@@ -293,16 +296,17 @@ class Preparing:
         repository, and commit what it wrote."""
         if not self.repositories:
             return
-        sources = self.fetch_sources([repository.key for repository in self.repositories])
-        self.copy_notes(sources)
-        self.warn_of_engines(sources)
+        fetched = self.fetch_sources([repository.key for repository in self.repositories])
+        self.put_back(fetched)
+        self.copy_notes()
+        self.warn_of_engines(fetched)
         title = targets.title(self.manifest)
         for repository in self.repositories:
             cli = Cli(
                 repository.owner.command,
                 self.copies[repository.key],
                 self.log,
-                sources[repository.key],
+                fetched[repository.key],
             )
             arguments = (
                 UPGRADE,
@@ -321,6 +325,42 @@ class Preparing:
                 call,
                 pull_title(self.manifest, repository.key, self.refs.get(repository.key)),
             )
+
+    def to_main(self, repository: str) -> bool:
+        """Whether the build takes the repository's template to its Development Repository's
+        `main`, by `--to main` or `--source <template>=main`."""
+        return self.refs.get(repository) == targets.MAIN
+
+    def put_back(self, fetched: Mapping[str, Path]) -> None:
+        """Put back each repository going to its template's `main` whose configuration `main`'s
+        template doesn't read, an unmerged schema raise, so its upgrade and migrate units build
+        forward from there."""
+        for repository in self.repositories:
+            key = repository.key
+            if not self.to_main(key):
+                continue
+            with self.screen.busy(f"Checking that {key}'s main template reads its configuration"):
+                done = sources.put_back(
+                    self.copies[key],
+                    key,
+                    fetched[key],
+                    [component.key for component in repository.components],
+                    self.manifest.templates[key].commit,
+                )
+            if done is not None:
+                self.committed.setdefault(key, []).append(done)
+
+    def leave_unchanged(self) -> None:
+        """Leave as it is each repository going to its template's `main` whose build changes
+        only its template source record's commit: `main` holds what it runs, as after its source
+        merged."""
+        for repository in self.repositories:
+            key, copy = repository.key, self.copies[repository.key]
+            if self.to_main(key) and gitops.changed_files(copy, self.base[key], "HEAD") == {
+                SOURCE_RECORD.as_posix()
+            }:
+                places.checkout(copy, self.base[key], self.branch_of(key))
+                self.committed.pop(key, None)
 
     def migrate(self) -> None:
         """Run the `migrate` of each component the instance lists in a differing repository,
@@ -475,18 +515,16 @@ class Preparing:
                     "orange1",
                 )
 
-    def copy_notes(self, sources: dict[str, Path]) -> None:
-        """Copy the release notes of each template the build moves into the run's
-        `notes/<template>/`, and name each."""
+    def copy_notes(self) -> None:
+        """Copy the release notes of each published Platform Version the build crosses into the
+        run's `notes/`, and name each."""
         copied = template_sources.copy_notes(
             self.session.releases,
             self.manifest.platform_version,
             self.start,
-            sources,
-            lambda repository, version: self.record.file("notes", repository, f"{version}.md"),
+            lambda version: self.record.file("notes", f"{version}.md"),
         )
-        self.notes = [self.session.relative(path) for path in copied]
-        self.versions = list(dict.fromkeys(path.stem for path in copied))
+        self.versions = [path.stem for path in copied]
         if copied:
             self.screen.blank()
         for path in copied:
@@ -506,10 +544,13 @@ class Preparing:
             for path in dict.fromkeys(self.restored.get(key, [])):
                 (removed if path in gone else restored).append((key, path))
         screen.blank()
+        builds = f"Builds {targets.release(self.manifest)} on {', '.join(self.branches)}"
+        changes = _count(len(built), "repository changes", "repositories change")
         screen.print(
             Text(
-                f"Builds {targets.title(self.manifest)} on {', '.join(self.branches)}: "
-                f"{_count(len(built), 'repository changes', 'repositories change')}."
+                f"{targets.said(builds, self.manifest)}\n{changes}."
+                if self.manifest.sources
+                else f"{builds}: {changes}."
             )
         )
         screen.section(RESTORED, grouped(restored))
@@ -580,7 +621,6 @@ class Opening:
         # The templates `--source` names, whose branches alone are this target's; None for `--to`.
         self.sources = sources
         self.command = f"dp-instance prepare {option} --open-prs"
-        self.title = targets.title(building.manifest)
         # GitHub's branch as each copy fetched it, which each push leases.
         self.leases = {
             key: gitops.branches({key: self.copies[key]}, building.branch_of(key)).get(key, "")
@@ -715,10 +755,11 @@ class Opening:
                 if item["author"] != self.viewer(key):
                     self.screen.note(self.others(item, key))
                     continue
+                release = targets.release(self.manifest)
                 why = (
-                    f"{self.title} no longer changes {key}"
+                    f"{release} no longer changes {key}"
                     if item["branch"] == own
-                    else f"{self.title} replaces {item['branch']}"
+                    else f"{release} replaces {item['branch']}"
                 )
                 github.close(
                     self.copies[key],
@@ -726,7 +767,7 @@ class Opening:
                     item["number"],
                     f"Closed by dp-instance: {why}.",
                 )
-                self.screen.note(f"Closed {item['url']}: {why}.")
+                self.screen.note(targets.said(f"Closed {item['url']}: {why}", self.manifest))
                 closed.append(item["url"])
         return closed
 
@@ -867,7 +908,8 @@ class Opening:
         )
         rest = [
             *needs,
-            f"One of the pull requests of {self.title}, one per repository it changes. {TOGETHER}",
+            f"One of the pull requests of {targets.release(self.manifest)}, one per repository it "
+            f"changes. {TOGETHER}",
             "",
             f"`dp-instance plan {self.option} --update-prs` writes the plan in a comment.",
         ]
@@ -878,13 +920,25 @@ class Opening:
         building = self.building
         old = building.held[repository].commit[:12]
         new = self.manifest.templates[repository].commit[:12]
-        start = f" from Platform {building.start}" if building.start else ""
+        start = (
+            f" from Platform {building.start}"
+            if building.start and building.start != self.manifest.platform_version
+            else ""
+        )
         lines = [
-            f"Brings {self.instance.key}'s {repository} to {self.title}{start}: {old} → {new}."
+            f"Brings {self.instance.key}'s {repository}{start} to "
+            f"{targets.release(self.manifest)}: {old} → {new}."
         ]
+        if self.manifest.sources:
+            lines += [
+                "",
+                "Template sources:",
+                "",
+                *(f"- {item}" for item in targets.sources(self.manifest)),
+                "",
+            ]
         if building.versions:
-            notes = ", ".join(f"docs/releases/{item}.md" for item in building.versions)
-            lines.append(f"Release notes: {notes}")
+            lines.append(f"Release notes: {', '.join(map(notes_url, building.versions))}")
         return lines
 
     # Auto-merge ------------------------------------------------------------------------------
@@ -994,14 +1048,22 @@ def opened_result(
     )
 
 
-def nothing_to_prepare(session: Session, run: Record, target: Manifest) -> Result:
-    """End a prepare whose target differs from `main` in no template."""
-    message = (
-        f"Nothing to prepare: main runs every template at the commits {targets.title(target)} "
-        "names."
+def nothing_to_prepare(
+    session: Session, run: Record, target: Manifest, *, held_files: bool = False
+) -> Result:
+    """End a prepare whose target differs from `main` in no template, or, with ``held_files``,
+    whose build changes no repository's files."""
+    title, release = targets.title(target), targets.release(target)
+    held = (
+        "main holds the files of the commits"
+        if held_files
+        else "main runs every template at the commits"
     )
+    message = f"Nothing to prepare: {held} {title} names."
     run.complete(NO_CHANGES, message)
-    session.screen.ending(NO_CHANGES, message)
+    session.screen.ending(
+        NO_CHANGES, targets.said(f"Nothing to prepare: {held} {release} names", target)
+    )
     return Result("prepare", NO_CHANGES, message, {"run": run.id})
 
 

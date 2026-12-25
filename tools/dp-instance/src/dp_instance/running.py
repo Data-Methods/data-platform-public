@@ -17,13 +17,16 @@ from rich.text import Text
 
 from . import active, applied, gitops, listing, places, targets
 from .active import Held
-from .instance import Instance, SourceRecord, listed_components
-from .manifest import Releases
+from .instance import Instance, SourceRecord, enabled_components, listed_components
+from .manifest import Manifest, Releases
 from .outcome import Stop
 from .screen import grouped
 
 NOT_APPLIED = "Platform not applied yet"
 UNKNOWN = "Platform unknown"
+# What the platform runs where every template it applied is at a source, as on Data Methods'
+# development instance, which runs each template's Development Repository `main`.
+SOURCES = "Template sources"
 
 
 def said(
@@ -32,8 +35,8 @@ def said(
     outputs: applied.Outputs,
     copies: Mapping[str, Path],
 ) -> str:
-    """What the platform runs: where the records at the components' applied commits stand.
-    ``copies`` hold the applied commits."""
+    """What the platform runs: where the records at the components' applied commits stand, or
+    `Template sources` where every one is at a source. ``copies`` hold the applied commits."""
     if outputs.found is None:
         return UNKNOWN
     try:
@@ -42,17 +45,22 @@ def said(
             return UNKNOWN
         if not recorded:
             return NOT_APPLIED
+        if all(item.version is None for item in recorded):
+            return SOURCES
         standing = active.standing(recorded, releases)
     except Stop:
         return UNKNOWN
     return targets.named(standing) if standing.at is not None else UNKNOWN
 
 
-def works_on(doing: str, release: str, runs: str) -> str:
-    """What a command works on, as its header's last line says it, with the release it goes to
-    when the line above doesn't end with it."""
-    going = targets.UPGRADING + release.removeprefix("Platform ")
-    return doing if runs == release or runs.endswith(going) else f"{doing}, {release}"
+def works_on(doing: str, manifest: Manifest, runs: str) -> str:
+    """What a command works on, as its header's last line says it above the templates it takes at
+    a source, with the release it goes to when the line above doesn't name it already."""
+    title = targets.title(manifest)
+    going = targets.UPGRADING + title.removeprefix("Platform ")
+    return (
+        doing if runs == title or runs.endswith(going) else f"{doing}, {targets.release(manifest)}"
+    )
 
 
 @dataclass(frozen=True)
@@ -136,6 +144,8 @@ MERGED = "Merged, not applied:"
 # Why no repository's merged commits are known.
 NOT_READ = "the Component Outputs weren't read"
 NONE_APPLIED = "nothing is applied yet"
+# Why one repository's aren't: no component of it has an applied commit.
+NOT_YET = "not applied yet"
 
 
 @dataclass(frozen=True)
@@ -171,6 +181,14 @@ class Merged:
         )
 
 
+def _enabled(copies: Mapping[str, Path]) -> frozenset[str]:
+    """The components `components.json` lists enabled; none when it can't be read."""
+    try:
+        return enabled_components(copies)
+    except Stop:
+        return frozenset()
+
+
 def _listed(copies: Mapping[str, Path]) -> frozenset[str]:
     """The components `components.json` lists, the only ones a walk includes; none when it can't
     be read, and then every component counts."""
@@ -197,15 +215,16 @@ def merged(
         return Merged(unread=stop.message)
     if not any(item.commit for item in each):
         return Merged(unread=NONE_APPLIED)
-    listed = _listed(copies)
+    listed, enabled = _listed(copies), _enabled(copies)
     commits: list[dict[str, str]] = []
     unknown: list[dict[str, str]] = []
     for repository in repositories:
         key = repository.key
-        # No walk includes a component the list leaves out, so its applied commit stays behind.
+        # No walk includes a component the list leaves out, so its applied commit stays behind. One
+        # listed `enabled: false` and not registered is destroyed, with nothing left to apply.
         own = [item for item in each if item.template == key and (not listed or item.key in listed)]
         if key not in copies or not (
-            own or any(component.key in listed for component in repository.components)
+            own or any(component.key in enabled for component in repository.components)
         ):
             continue
         try:
@@ -221,7 +240,7 @@ def _since(key: str, copy: Path, own: list[_Applied], main: str) -> list[dict[st
         raise Stop("failed", "what was applied of it can't be read")
     at = {item.commit for item in own if item.commit is not None}
     if not at:
-        raise Stop("failed", "not applied yet")
+        raise Stop("failed", NOT_YET)
     missing = sorted(commit for commit in at if not places.has(copy, commit))
     if missing:
         raise Stop("failed", f"the commit applied, {missing[0][:12]}, isn't in its copy")
@@ -256,3 +275,21 @@ def left(
     told = {item["repository"] for item in (*merged.commits, *merged.unknown)}
     told -= {item.template for item in current}
     return [item.key for item in each if item not in current and item.template not in told]
+
+
+def undeployed(outputs: applied.Outputs, merged: Merged, copies: Mapping[str, Path]) -> list[str]:
+    """Each component listed enabled that the Component Outputs don't record, which only an apply
+    deploys, but those of a repository the merged list says isn't applied yet."""
+    if outputs.found is None:
+        return []
+    told = {item["repository"] for item in merged.unknown if item["message"] == NOT_YET}
+    try:
+        covered = {
+            component.key
+            for repository in listing.of(copies)
+            if repository.key in told
+            for component in repository.components
+        }
+    except Stop:
+        covered = set()
+    return sorted(_enabled(copies) - applied.registered(outputs.found) - covered)

@@ -8,8 +8,9 @@ new checkout named after that repository (see `new_checkout`), sets the reposito
 copies the template's sample configuration into each empty folder of its `config/` with the
 repository's address, commits that as the baseline on `main`, so the instance's own configuration
 is the commits after it, and writes the repository map. On a kept repository the baseline is one
-commit on top of its `main`, which keeps its `config/`. Then it stops for you to write and commit the configuration; `apply` deploys
-only what is committed. Its run record keeps the release's manifest.
+commit on top of its `main`, which keeps its `config/`. Then it stops for you to write and commit
+the configuration; `apply` deploys only what is committed. A run that fails removes the checkout it
+made and writes no map, so `init` can run again. Its run record keeps the release's manifest.
 
 `plan` first runs Infrastructure's preflight from that checkout, and plans nothing when it doesn't
 pass. `plan` and `apply` are dp-instance's walk over Infrastructure's steps, in that checkout, through
@@ -27,11 +28,14 @@ holds the run lock and refuses, naming what is left, unless the Component Output
 component but Infrastructure and no Infrastructure step outside the Foundation that still
 publishes an output: `dp-instance destroy --instance` removes those first. Then it destroys the
 Foundation's steps after the move, newest first, while their state is still in its account: the
-repository's rulesets go, and the repository is forgotten and stays on GitHub. Then it applies
-the destroy of `state-move`, which moves the state and Infrastructure's record back into the
-checkout, and lets the lock go, since it lives in the account the teardown removes. Then it
-destroys each step before the move, newest first, as `dp-instance destroy` does, the Key Vaults'
-purge included. Run again after a stop, it takes up where it stopped.
+repository's rulesets go, and the repository is forgotten and stays on GitHub. Its opening report
+also plans each step before the move from the state in its account, only to show it, so one
+question covers the whole teardown. Then it applies the destroy of `state-move`, which moves the
+state and Infrastructure's record back into the checkout, and lets the lock go, since it lives in
+the account the teardown removes. Then it destroys each step before the move, newest first, as
+`dp-instance destroy` does, the Key Vaults' purge included: each plans again, and the opening yes
+covers it only where that plan matches the one shown. Run again after a stop, it takes up where it
+stopped.
 
 Each keeps a run record in `.dp-instance/runs/` of the folder that holds the checkout. Once the
 component says the state is in its account, the walk creates the instance's shared state there
@@ -42,6 +46,7 @@ keeps this workstation's template keys in the Platform Infrastructure Key Vault.
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -67,7 +72,7 @@ from .instance import (
     stored_path,
     unmapped_infrastructure,
 )
-from .outcome import NO_CHANGES, Result, Stop, failed, naming
+from .outcome import NO_CHANGES, Result, Stop, ended_by, failed, naming
 from .preflight import Check, Preflights, preflights_passed
 from .record import Record, runs_folder
 from .screen import Block, Screen
@@ -75,9 +80,16 @@ from .sequence import Node, order
 from .session import Options, Session, releases_of
 from .shared import Location, Shared
 from .walk import destroying
-from .walk.applying import APPLIED, APPROVED_DESTROYS, Applied, Applying, moved
+from .walk.applying import (
+    APPLIED,
+    APPROVED_DESTROYS,
+    NOTHING_APPLIED,
+    Applied,
+    Applying,
+    moved,
+)
 from .walk.graph import Graph, graph
-from .walk.planning import Ending, Planning, discard_saved, end, planned_ending
+from .walk.planning import Ending, Planning, discard_plans, end, planned_ending
 
 # The component and command that declare the initial deployment.
 COMPONENT = "infrastructure"
@@ -96,6 +108,11 @@ DOING = {"plan": "Planning", "apply": "Applying", "destroy": "Destroying"}
 FINISHED = (
     "The Foundation is deployed, and main is on GitHub. `dp-instance apply` deploys the rest "
     "of the platform."
+)
+# What a stop once the state is back in the checkout says was done.
+BACK_IN_CHECKOUT = (
+    "The repository is forgotten and the Terraform state is back in the checkout, but no step "
+    "before the move was destroyed"
 )
 
 
@@ -196,7 +213,12 @@ def init(
     record.manifest_path.write_text(manifest.text, encoding="utf-8")
     screen.save_to(Log(record.log_path).write)
     screen.run_record(f"{record.folder.relative_to(root).as_posix()}/")
-    screen.header(instance, running.NOT_APPLIED, works_on=f"Setting up the checkout, {release}")
+    screen.header(
+        instance,
+        running.NOT_APPLIED,
+        works_on=f"Setting up the checkout, {targets.release(manifest)}",
+        listed=targets.sources(manifest),
+    )
     screen.begin("the checkout")
     try:
         with screen.busy(f"Reading {repository}"):
@@ -206,30 +228,32 @@ def init(
             new_checkout.refuse_unkept(fetched, repository, instance, COMPONENT, found, url=True)
 
         new_checkout.make(screen, instance, found, destination, [], check if kept_main else None)
-        if kept_main:
-            new_checkout.on_kept(destination, repository)
-        else:
-            gitops.git("remote", "add", "origin", repository, cwd=destination)
-        new_checkout.sample(screen, destination, instance)
-        _write_repository(destination, repository)
-        mapped = Mapped(
-            destination.resolve(), stored_path(root, destination), repository, INFRASTRUCTURE
-        )
-        Instance(root, instance, [mapped]).save()
-        gitops.git("add", "--all", cwd=destination)
-        what = (
-            "the template on the kept repository, its configuration kept"
-            if kept_main
-            else "the template and its sample configuration"
-        )
-        gitops.git("commit", "--quiet", "-m", f"{release}: {what}", cwd=destination)
-        commit = gitops.git("rev-parse", "HEAD", cwd=destination).stdout.strip()
-        screen.labelled("Baseline:", f"main at {commit[:12]}, {what}")
-    except Stop as stop:
-        record.stop("failed", stop.detail.get("reason", stop.status), stop.message)
-        raise
-    except KeyboardInterrupt:
-        record.stop("failed", "interrupted", "Interrupted.")
+        with new_checkout.removed_on_failure(destination):
+            if kept_main:
+                new_checkout.on_kept(destination, repository)
+            else:
+                gitops.git("remote", "add", "origin", repository, cwd=destination)
+                gitops.track_main(destination)
+            new_checkout.sample(screen, destination, instance)
+            _write_repository(destination, repository)
+            if kept_main:
+                what = "the template on the kept repository, its configuration kept"
+                new_checkout.commit_kept(
+                    destination, f"{release}: {what}", manifest.platform_version
+                )
+            else:
+                what = "the template and its sample configuration"
+                gitops.git("add", "--all", cwd=destination)
+                gitops.git("commit", "--quiet", "-m", f"{release}: {what}", cwd=destination)
+            baseline = gitops.head(destination)
+            # Last, since `init` refuses a folder that holds a map, a failed run's included.
+            mapped = Mapped(
+                destination.resolve(), stored_path(root, destination), repository, INFRASTRUCTURE
+            )
+            Instance(root, instance, [mapped]).save()
+        screen.labelled("Baseline:", f"main at {baseline[:12]}, {what}")
+    except (Stop, KeyboardInterrupt, OSError) as error:
+        record.cut(ended_by(error))
         raise
     message = (
         f"{destination.name} is set up at {release}, its baseline committed. Set each value of its "
@@ -371,24 +395,24 @@ class Foundation:
         try:
             with self.held:
                 return self.walk()
-        except KeyboardInterrupt:
-            self.record.stop("failed", "interrupted", "Interrupted.")
-            raise
-        except Stop as stop:
-            # A stop before the header's read still has one above its message.
-            self.header(running.UNKNOWN)
-            self.record.result(stop.ends, stop.message)
-            self.record.stop(stop.status, stop.detail.get("reason", stop.status), stop.message)
+        except (Stop, KeyboardInterrupt, OSError) as error:
+            if isinstance(error, Stop):
+                # A stop before the header's read still has one above its message.
+                self.header(running.UNKNOWN)
+            self.record.cut(ended_by(error))
             raise
         finally:
-            discard_saved(self.record.folder)
+            discard_plans(self.record.folder)
 
     def header(self, runs: str) -> None:
         """Show the command's opening, once."""
-        works_on = running.works_on(
-            f"{DOING[self.operation]} the Foundation", targets.title(self.manifest), runs
+        works_on = running.works_on(f"{DOING[self.operation]} the Foundation", self.manifest, runs)
+        self.screen.header(
+            self.session.instance.key,
+            runs,
+            works_on=works_on,
+            listed=targets.sources(self.manifest),
         )
-        self.screen.header(self.session.instance.key, runs, works_on=works_on)
 
     def runs(self) -> str:
         """What the platform runs: nothing before the state account exists, then what the
@@ -452,7 +476,7 @@ class Foundation:
             )
         walked = self.steps(planning, declarations, initial, moved=moved)
         planning.open()
-        opening = planning.run(walked)
+        opening = planning.run(walked, renewing=self.operation == "apply")
         planned = self.operation == "plan"
         if planned:
             planning.report(opening)
@@ -522,25 +546,32 @@ class Foundation:
                 for node in nodes[at + 1 :]
                 if node.step.destroy == destroying.FOUNDATION and not node.step.check
             }
-            ending = self.destroy(planning, nodes, {nodes[at].id, *after})
+            ending, walked = self.destroy(
+                planning, nodes, {nodes[at].id, *after}, ahead=_in_checkout(nodes[:at])
+            )
             if ending.status != NO_CHANGES:
                 return end(planning, "foundation destroy", ending, planned=False)
+            before = ending.detail["applied"]
+            approved, by_flag, continued = walked.approved, walked.by_flag, True
             # The lock lives in the state account, which the steps before the move remove.
             self.held.close()
             self.locked = False
             planning = self.planning(published=set())
+        else:
+            before = []
+            approved, by_flag, continued = set(), set(), False
         # The move comes first again: it finishes a move back that stopped once the state was
         # here, and plans nothing otherwise.
         through = nodes[: at + 1]
-        ending = self.destroy(
+        ending, _ = self.destroy(
             planning,
             through,
-            {
-                node.id
-                for node in through
-                if destroying.destroyable(node) or node.step.destroy == destroying.FOUNDATION
-            },
+            _in_checkout(through),
+            approved=approved,
+            by_flag=by_flag,
+            continued=continued,
         )
+        ending.detail["applied"] = sorted({*before, *ending.detail["applied"]})
         if ending.status == NO_CHANGES:
             ending.message = (
                 "The Foundation is destroyed. The Client Infrastructure Repository stays on "
@@ -548,28 +579,55 @@ class Foundation:
             )
         return end(planning, "foundation destroy", ending, planned=False)
 
-    def destroy(self, planning: Planning, steps: tuple[Node, ...], ids: set[str]) -> Ending:
+    def destroy(
+        self,
+        planning: Planning,
+        steps: tuple[Node, ...],
+        ids: set[str],
+        *,
+        ahead: Collection[str] = (),
+        approved: Collection[str] = (),
+        by_flag: Collection[str] = (),
+        continued: bool = False,
+    ) -> tuple[Ending, Applying]:
         """Plan the Foundation's destroy of the steps ``ids``, newest first, ask once and apply
-        it, as `dp-instance destroy` does."""
-        walked = destroying.graph(steps, graph(steps, set()).edges, ids, foundation=True)
+        it, as `dp-instance destroy` does.
+
+        The steps ``ahead`` are planned too, each alone and as things stand, only to be shown and
+        asked about; the walk that destroys them later takes the ``approved`` decisions and
+        those flagged by `--approve-destroys`, which cover a plan of its own only where it
+        matches.
+        """
+        edges = graph(steps, set()).edges
+        walking = destroying.graph(steps, edges, ids, foundation=True)
+        # Each planned alone, since what they depend on is destroyed only after the move back.
+        shown = destroying.graph(steps, {}, ahead, foundation=True)
+        joined = destroying.joined(walking, shown)
         options = self.session.options
         if options.approve_destroys:
             # Empty until the walk lets a destroy through, so the record says the flag was given.
             self.record.data.setdefault(APPROVED_DESTROYS, [])
         self.record.save()
         planning.open()
-        planned = planning.run(walked)
-        return Applying(
+        planned = planning.run(joined, renewing=True)
+        walked = joined.part(ids)
+        applying = Applying(
             planning,
             walked,
-            planned,
+            [item for item in planned if item.id in ids],
             command="dp-instance foundation destroy",
-            auto_approve=options.auto_approve,
+            auto_approve=options.approve_destroys,
             approve_destroys=options.approve_destroys,
             marking=False,
             deregistering=frozenset(),
             destroying=True,
-        ).walk()
+            ahead=[item for item in planned if item.id in ahead],
+            approved=approved,
+            by_flag=by_flag,
+            continued=continued,
+            nothing=BACK_IN_CHECKOUT if continued else NOTHING_APPLIED,
+        )
+        return applying.walk(), applying
 
     def preflight(self, declared: Declaration) -> str | None:
         """Run Infrastructure's preflight from the checkout, with the messages `dp-instance
@@ -637,6 +695,15 @@ class Foundation:
         if node.step.name == self.move and ended.status == APPLIED and not self.locked:
             _share(self.checkout)
             self.lock()
+
+
+def _in_checkout(steps: tuple[Node, ...]) -> set[str]:
+    """Which of ``steps`` the teardown destroys once the state is back in the checkout."""
+    return {
+        node.id
+        for node in steps
+        if destroying.destroyable(node) or node.step.destroy == destroying.FOUNDATION
+    }
 
 
 def _refuse_left(found: dict, nodes: tuple[Node, ...]) -> None:
