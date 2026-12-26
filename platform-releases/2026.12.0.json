@@ -1,0 +1,41 @@
+{
+  "schema_version": 4,
+  "platform_version": "2026.12.0",
+  "dp_instance": {
+    "repo": "Data-Methods/data-platform-public",
+    "commit": "974e9fc7ceabd0e2731d1478e169375417ebbc91",
+    "version": "13.0.0"
+  },
+  "templates": {
+    "data-platform-application-identity": {
+      "repo": "Data-Methods/data-platform-application-identity-template",
+      "commit": "50910db740fb73136c9dc775c01fb0f1dda098bd",
+      "version": "1.0.30"
+    },
+    "data-platform-copilot-agent": {
+      "repo": "Data-Methods/data-platform-copilot-agent-template",
+      "commit": "de7c655a74494024d16ed56bd8398a655f45283c",
+      "version": "1.0.23"
+    },
+    "data-platform-data-driven-leadership": {
+      "repo": "Data-Methods/data-platform-data-driven-leadership-template",
+      "commit": "afcbdda5583bb3ad31cdb69dfbffaf16589e3155",
+      "version": "1.0.10"
+    },
+    "data-platform-external-ingress-storage": {
+      "repo": "Data-Methods/data-platform-external-ingress-storage-template",
+      "commit": "f475756d01ad127915d0f67b32b1e98002409cdf",
+      "version": "1.0.40"
+    },
+    "data-platform-infrastructure": {
+      "repo": "Data-Methods/data-platform-infrastructure-template",
+      "commit": "5901fd0c6187c729db89bf8738a7a286f8e7527c",
+      "version": "1.0.66"
+    },
+    "data-platform-iot": {
+      "repo": "Data-Methods/data-platform-iot-template",
+      "commit": "cdcefff9f62956dbe5afbe0c6c92c2059af23b1a",
+      "version": "1.0.48"
+    }
+  }
+}
